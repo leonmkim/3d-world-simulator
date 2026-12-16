@@ -188,7 +188,10 @@ and `action_std`, never switching restricted loading off) and execute `SpatialCo
 - **Flagged true-history diagnostic (`--true-history`):** Restricted strictly to
   `role == "development_reference"` with an empty `case_id` (refused before array reads on
   evaluation files). For target `k >= s+5`, feeds real frames `[k-5..k-1]` and anchor `s`;
-  observation `t+1` is first read for target `t+2`.
+  observation `t+1` is first read for target `t+2`. When the true-history HDF5 specifies a
+  different workspace than the loaded model, `rollout.py` refuses unless `--rebind-workspace`
+  (or explicit `--workspace-min`/`--workspace-max`) is passed; it never infers another
+  workspace silently from file attributes.
 
 ## 6. Final-Stage Checkpoint Selection
 
@@ -229,3 +232,55 @@ For lab jobs, `baseline/rollout.py` provides a separate audited adapter:
 - `verify_lab_workspace_binding` verifies encoder bounds, `spatial_action` contact-map
   peaks, `gripper_region` loss boxes, and decoded metric cell coordinates against the same
   frozen box before any optimization begins.
+
+## 9. Monitored Dynamics Wrapper (`baseline/train_dynamics.py`) for Pretraining and Adaptation
+
+`baseline/train_dynamics.py` wraps the unchanged released `deform360/train.py` in `baseline/`
+without modifying any file under `deform360/`:
+
+- **Bounded segment handle pool (`--max-open-handles`, default `64`):** Both
+  `SeededSegmentDataset` (`baseline/segments.py`) and `MonitoredSegmentDataset`
+  (`baseline/train_dynamics.py`) cap concurrently open segment HDF5 handles per worker via an
+  LRU pool and compute `compute_action_norm_params()` while closing every file immediately,
+  matching `deform360.data.SegmentDataset` bit-for-bit across `1,500+` segments.
+- **Seeded draws, atomic single-file checkpoints, and sprint monitoring records:** Uses
+  `DeterministicWrapBatchSampler` and `MonitoredSegmentDataset` to seed window draws across
+  loader wraps independently of `DataLoader` workers, verifies finite loss and gradients
+  before every `optimizer.step()` (preserving `last_valid.pth`), embeds the `weights_only=True`-safe
+  `restart_state` (epoch, global step, dataset identity, and Python/NumPy/PyTorch RNG states)
+  directly inside every atomically written `.pth` checkpoint so a kill at any moment leaves a
+  matching model-and-RNG pair (never writing a separate `.restart_state.pt` sidecar; legacy
+  checkpoints without embedded `restart_state` require a matching-epoch sidecar and refuse
+  both torn pairs and missing sidecars unless `--allow-legacy-missing-restart-state` is passed
+  explicitly), and records `draws.tsv`, `noise_draws.tsv`, `rng_states.tsv`, `updates.tsv`,
+  and `curve.tsv`.
+- **Per-interaction adaptation (`--init-from`):**
+  - Loads parent weights and parent `action_mean`/`action_std` via
+    `restricted_load_dynamics_checkpoint` (`weights_only=True` with explicit NumPy allowlist)
+    and writes the parent statistics to `out_dir/action_norm_params.npz` before invoking
+    `deform360.train.main()`, so action statistics are never recomputed from a single clip.
+  - Starts a fresh `AdamW` optimizer and fresh `CosineAnnealingLR` at epoch `0`, update `0`.
+  - Supports a fixed number of feedback steps via `--fixed-ar <K>` (for example `--fixed-ar 5
+    --n-epochs 20 --iters 100 --lr 1e-5 --min-lr 1e-6`) while keeping the released five-stage
+    schedule (`1 2 3 4 5` / `20 40 60 80 240`) as default.
+  - Saves immutable restricted-loadable checkpoints at requested update counts via
+    `--checkpoint-updates` (for example `--checkpoint-updates 250 500 1000 2000` ->
+    `checkpoints/update_000250.pth`, `update_000500.pth`, `update_001000.pth`,
+    `update_002000.pth`, including mid-epoch boundaries right after `opt.step()` and
+    `sched.step()`).
+  - Supports cross-workspace adaptation via `--rebind-workspace --workspace-min ...
+    --workspace-max ...`, binding `SpatialCoarse.lo` and `vs` to the new box after loading
+    parent weights while preserving parent `action_mean` and `action_std` (and refusing silent
+    workspace mismatches when `--rebind-workspace` is omitted).
+- **Strict `--resume` identity binding and action-stat preservation:** `--resume` continues
+  the same run using restricted loading, binds strictly to the actual input segment files via
+  `dataset_identity["input_files"]`, and refuses any differing file (even with identical
+  segment labels) with a message naming the first differing file and recommending `--init-from`.
+  Manifest digests (from `--manifest-tsv` or sibling `outputs.tsv`/`inputs.tsv`) are matched
+  strictly by resolved full path (never basename); unlisted paths are hashed directly, every
+  matched file verifies byte size when provided, a deterministic sample of up to 8 files is
+  verified against real SHA-256 on every run, and on `--resume` of fine-tuning/small runs
+  (`<= 32` files) every file's real SHA-256 is verified. Before `deform360/train.py` builds its
+  datasets, `--resume` also validates the checkpoint's `action_mean`/`action_std` against its
+  model buffers, restores them into `out_dir/action_norm_params.npz` when resuming into a fresh
+  output directory, and refuses conflicting existing `action_norm_params.npz` files.

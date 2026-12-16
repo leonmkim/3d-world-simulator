@@ -10,6 +10,7 @@ from baseline.codec import (
     filter_decoded_gaussians,
     load_object_codec_checkpoint,
     rasterize_bottleneck_occ,
+    rebind_codec_workspace,
     rgb_signed_to_01,
     rgb_u8_to_signed,
 )
@@ -64,6 +65,7 @@ __all__ = [
     "load_object_codec_checkpoint",
     "rasterize_bottleneck_occ",
     "read_episode_header",
+    "rebind_codec_workspace",
     "rgb_signed_to_01",
     "rgb_u8_to_signed",
     "transform_points_rigid",

@@ -23,6 +23,7 @@ Contract Update 6:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
@@ -58,6 +59,7 @@ EROSION_ORDER_FULL_STREAM = "full_stream"
 VALID_EROSION_ORDERS = frozenset({EROSION_ORDER_RELEASED, EROSION_ORDER_FULL_STREAM})
 
 TRAINING_ROLES = frozenset({"development_train", "evaluation_fit"})
+DEFAULT_MAX_OPEN_HANDLES = 64
 FORBIDDEN_TRAINING_ROLES = frozenset(
     {"development_reference", "forecast_seed", "development_reconstruction"}
 )
@@ -691,9 +693,18 @@ class SeededSegmentDataset(Dataset):
         record_draws: bool = True,
         include_draw_meta: bool = True,
         max_hist_noise: float = MAX_HIST_NOISE,
+        max_open_handles: int = DEFAULT_MAX_OPEN_HANDLES,
     ) -> None:
+        if int(max_open_handles) < 1:
+            raise ValueError(f"max_open_handles must be >= 1, got {max_open_handles}.")
         _verify_segment_directory_roles(folder, context="seeded segment dataset initialization")
         self.inner = SegmentDataset(folder, seq_len, action_mean=action_mean, action_std=action_std, train=train)
+        self.max_open_handles = int(max_open_handles)
+        self._handles: OrderedDict[int, h5py.File] = OrderedDict()
+        self.inner.handles = self._handles
+        self.handle_opens = 0
+        self.handle_evictions = 0
+        self.peak_open_handles = 0
         self.seed = int(seed)
         self.epoch = 0
         self.record_draws = bool(record_draws)
@@ -725,12 +736,43 @@ class SeededSegmentDataset(Dataset):
         return len(self.inner)
 
     def compute_action_norm_params(self) -> tuple[np.ndarray, np.ndarray]:
-        return self.inner.compute_action_norm_params()
+        """Bit-identical to ``SegmentDataset.compute_action_norm_params`` while closing every file immediately."""
+        chunks: list[np.ndarray] = []
+        for fp in self.inner.files:
+            with h5py.File(fp, "r") as f:
+                chunks.append(f["action"][:].astype(np.float32))
+        a = np.concatenate(chunks, 0)
+        std = a.std(0)
+        std[std < 0.02] = 1.0
+        return np.r_[a.mean(0), 0].astype(np.float32), np.r_[std, 1].astype(np.float32)
+
+    def _get_handle(self, ei: int) -> h5py.File:
+        key = int(ei)
+        f = self._handles.get(key)
+        if f is not None:
+            self._handles.move_to_end(key)
+            return f
+        while len(self._handles) >= self.max_open_handles:
+            _, old = self._handles.popitem(last=False)
+            old.close()
+            self.handle_evictions += 1
+        f = h5py.File(self.inner.files[key], "r")
+        self._handles[key] = f
+        self.handle_opens += 1
+        if len(self._handles) > self.peak_open_handles:
+            self.peak_open_handles = len(self._handles)
+        return f
 
     def close(self) -> None:
-        for h in self.inner.handles.values():
+        for h in self._handles.values():
             h.close()
-        self.inner.handles.clear()
+        self._handles.clear()
+
+    def __enter__(self) -> "SeededSegmentDataset":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def _unpack_key(self, key: int | tuple[int, int, int, int]) -> tuple[int, int, int, int]:
         if isinstance(key, tuple):
@@ -756,9 +798,7 @@ class SeededSegmentDataset(Dataset):
     def __getitem__(self, key: int | tuple[int, int, int, int]) -> dict[str, object]:
         sample_idx, epoch, batch_idx, sample_pos = self._unpack_key(key)
         ei, base = self.inner.index[sample_idx]
-        if ei not in self.inner.handles:
-            self.inner.handles[ei] = h5py.File(self.inner.files[ei], "r")
-        f = self.inner.handles[ei]
+        f = self._get_handle(ei)
         T = len(f["z"])
         win_rng, noise_rng = self._rngs_for(sample_idx, epoch, batch_idx, sample_pos)
         d = int(win_rng.integers(1, min(MAX_STRIDE, (T - 1) // (self.inner.seq_len - 1)) + 1)) if self.inner.train else 1
@@ -852,6 +892,7 @@ def build_seeded_dynamics_loader(
     iters_per_epoch: int | None = None,
     num_workers: int = 0,
     pin_memory: bool = False,
+    max_open_handles: int = DEFAULT_MAX_OPEN_HANDLES,
 ) -> tuple[SeededSegmentDataset, SeededDynamicsBatchSampler, DataLoader]:
     """Build a worker-order-independent, restart-reproducible DataLoader around ``SegmentDataset``."""
     ds = SeededSegmentDataset(
@@ -863,6 +904,7 @@ def build_seeded_dynamics_loader(
         seed=seed,
         record_draws=(num_workers == 0),
         include_draw_meta=True,
+        max_open_handles=max_open_handles,
     )
     sampler = SeededDynamicsBatchSampler(
         len(ds),
@@ -888,11 +930,11 @@ def compute_action_norm_from_segments(
     """Compute released action normalization from a training segment directory only.
 
     Rejects any segment file tagged with ``development_reference`` or another non-training role
-    before reading datasets, then delegates to ``SegmentDataset.compute_action_norm_params()``.
+    before reading datasets, closing each file immediately to stay within FD limits.
     """
     _verify_segment_directory_roles(segment_dir, context="action normalization estimation")
-    ds = SegmentDataset(segment_dir, seq_len=seq_len, train=False)
-    return ds.compute_action_norm_params()
+    with SeededSegmentDataset(segment_dir, seq_len=seq_len, train=False) as ds:
+        return ds.compute_action_norm_params()
 
 
 def verify_segment_batches(
