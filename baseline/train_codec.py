@@ -55,6 +55,7 @@ from baseline.codec import (
 )
 from baseline.episode import (
     TRAINING_ROLES,
+    EpisodeAccessError,
     EpisodeReader,
     FramePointCloud,
     RenderView,
@@ -96,6 +97,10 @@ CURVE_COLUMNS = (
     "epoch",
     "epoch_step",
     "phase",
+    "recording_id",
+    "frame_index",
+    "pass_index",
+    "pass_pos",
     "lr",
     "total",
     "occ_bce_sum",
@@ -298,10 +303,112 @@ def load_local_vgg_lpips(
     return fn, info
 
 
+def load_frame_subset_tsv(path: str | Path) -> dict[str, list[int]]:
+    """Load an explicit training frame subset TSV with columns ``recording_id`` and ``frame`` (Update 10)."""
+    p = Path(path)
+    lines = [
+        ln.strip()
+        for ln in p.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    if not lines:
+        raise ValueError(f"{p}: frame subset TSV is empty.")
+    header = lines[0].split("\t")
+    if "recording_id" not in header or "frame" not in header:
+        raise ValueError(f"{p}: expected TSV columns 'recording_id' and 'frame', got {header}.")
+    rec_col = header.index("recording_id")
+    frame_col = header.index("frame")
+    subset: dict[str, list[int]] = {}
+    seen: dict[str, set[int]] = {}
+    for line_no, ln in enumerate(lines[1:], start=2):
+        parts = ln.split("\t")
+        if len(parts) <= max(rec_col, frame_col):
+            raise ValueError(f"{p}:{line_no}: malformed row {ln!r}.")
+        rec_id = parts[rec_col].strip()
+        if not rec_id:
+            raise ValueError(f"{p}:{line_no}: empty recording_id.")
+        frame_idx = int(parts[frame_col].strip())
+        if rec_id not in subset:
+            subset[rec_id] = []
+            seen[rec_id] = set()
+        if frame_idx not in seen[rec_id]:
+            seen[rec_id].add(frame_idx)
+            subset[rec_id].append(frame_idx)
+    if not subset:
+        raise ValueError(f"{p}: frame subset TSV contains zero frame rows.")
+    return subset
+
+
+def write_frames_tsv(path: str | Path, rows: Sequence[tuple[str, int]]) -> Path:
+    """Write consumed or admitted ``(recording_id, frame)`` pairs to a TSV file (Update 10)."""
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("recording_id\tframe\n")
+        for rec_id, frame_idx in rows:
+            f.write(f"{rec_id}\t{int(frame_idx)}\n")
+    os.replace(tmp, dst)
+    return dst
+
+
+class FramePassSampler:
+    """Draw frames without replacement over all admitted frames, reshuffling each pass (Update 9).
+
+    Every pass permutation is deterministically reproducible from ``(seed, pass_index)``
+    and its ``state_dict`` uses plain Python integers compatible with ``weights_only=True``.
+    """
+
+    def __init__(self, num_items: int, seed: int = 1701) -> None:
+        if int(num_items) <= 0:
+            raise ValueError(f"num_items must be > 0, got {num_items}.")
+        self.num_items = int(num_items)
+        self.seed = int(seed)
+        self.pass_index = 0
+        self.cursor = 0
+        self.order = self._make_order(0)
+
+    def _make_order(self, pass_index: int) -> list[int]:
+        ss = np.random.SeedSequence([self.seed, int(pass_index)])
+        rng = np.random.default_rng(ss)
+        return [int(i) for i in rng.permutation(self.num_items)]
+
+    def next(self) -> tuple[int, int, int]:
+        """Return ``(dataset_index, pass_index, position_in_pass)``."""
+        if self.cursor >= self.num_items:
+            self.pass_index += 1
+            self.cursor = 0
+            self.order = self._make_order(self.pass_index)
+        pos = self.cursor
+        item = self.order[pos]
+        self.cursor += 1
+        return item, self.pass_index, pos
+
+    def state_dict(self) -> dict[str, int]:
+        return {
+            "num_items": int(self.num_items),
+            "seed": int(self.seed),
+            "pass_index": int(self.pass_index),
+            "cursor": int(self.cursor),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if int(state["num_items"]) != self.num_items:
+            raise ValueError(
+                f"FramePassSampler num_items mismatch on resume: ckpt={state['num_items']} vs current={self.num_items}."
+            )
+        self.seed = int(state["seed"])
+        self.pass_index = int(state["pass_index"])
+        self.cursor = int(state["cursor"])
+        self.order = self._make_order(self.pass_index)
+
+
 class ObjectEpisodeDataset:
     """Training/validation collection of ``wsim_episode_v1`` episodes.
 
     Rejects ``development_reference`` and ``forecast_seed`` before any array read.
+    When ``frame_subset`` or ``frame_subset_tsv`` is provided (Update 10), only
+    the explicitly listed absolute frames are indexed or read.
     """
 
     def __init__(
@@ -310,13 +417,23 @@ class ObjectEpisodeDataset:
         *,
         workspace: WorkspaceBounds | None = None,
         allowed_roles: Sequence[str] = tuple(sorted(TRAINING_ROLES)),
+        frame_subset: dict[str, Sequence[int]] | None = None,
+        frame_subset_tsv: str | Path | None = None,
         context: str = "ObjectEpisodeDataset",
     ) -> None:
         if not episode_paths:
             raise ValueError(f"{context}: episode_paths must be non-empty.")
+        if frame_subset is not None and frame_subset_tsv is not None:
+            raise ValueError(f"{context}: specify at most one of frame_subset or frame_subset_tsv.")
+        resolved_subset = (
+            load_frame_subset_tsv(frame_subset_tsv)
+            if frame_subset_tsv is not None
+            else ({k: [int(v) for v in vs] for k, vs in frame_subset.items()} if frame_subset is not None else None)
+        )
         self.paths = [Path(p) for p in episode_paths]
         self.readers: list[EpisodeReader] = []
         self.index: list[tuple[int, int]] = []
+        self.last_norm_consumed_frames: list[tuple[str, int]] = []
         try:
             for ei, p in enumerate(self.paths):
                 r = EpisodeReader(
@@ -329,13 +446,38 @@ class ObjectEpisodeDataset:
                 if workspace is None:
                     workspace = r.workspace
                 self.readers.append(r)
-                for slot in range(len(r)):
-                    self.index.append((ei, slot))
+                if resolved_subset is None:
+                    for slot in range(len(r)):
+                        self.index.append((ei, slot))
+                else:
+                    rec_key = (
+                        r.header.recording_id
+                        if r.header.recording_id in resolved_subset
+                        else (r.header.uuid if r.header.uuid in resolved_subset else None)
+                    )
+                    if rec_key is None:
+                        raise EpisodeAccessError(
+                            f"{context}: recording_id={r.header.recording_id!r} (uuid={r.header.uuid!r}) "
+                            f"is absent from the explicit frame subset TSV."
+                        )
+                    for abs_frame in resolved_subset[rec_key]:
+                        slot = r.slot_for_frame(int(abs_frame))
+                        self.index.append((ei, slot))
         except Exception:
             self.close()
             raise
+        if not self.index:
+            self.close()
+            raise EpisodeAccessError(f"{context}: zero frames admitted after applying frame subset.")
         assert workspace is not None
         self.workspace = workspace
+
+    def allowed_frames(self) -> list[tuple[str, int]]:
+        """Return every admitted ``(recording_id, absolute_frame)`` pair in index order."""
+        return [
+            (self.readers[ei].header.recording_id, int(self.readers[ei].frame_indices[slot]))
+            for ei, slot in self.index
+        ]
 
     def close(self) -> None:
         for r in self.readers:
@@ -365,23 +507,28 @@ class ObjectEpisodeDataset:
         max_pts_per_frame: int = 4000,
         seed: int = 0,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Compute simulator-frame ``(pos_mean, pos_std)`` from training observations only,
-        matching ``AlohaPackedPCDataset.compute_norm_params``."""
+        """Compute simulator-frame ``(pos_mean, pos_std)`` from admitted training frames only,
+        matching ``AlohaPackedPCDataset.compute_norm_params``, and record consumed frames."""
         if len(self.index) == 0:
             raise ValueError("Cannot compute normalization statistics from an empty dataset.")
         rng = np.random.default_rng(int(seed))
         k = min(int(n_sample), len(self.index))
         chosen = rng.choice(len(self.index), size=k, replace=False)
         acc: list[np.ndarray] = []
+        consumed: list[tuple[str, int]] = []
         for idx in chosen:
             ei, slot = self.index[int(idx)]
-            pts = self.readers[ei].read_frame_points(slot).xyz_model_in_bounds
+            reader = self.readers[ei]
+            frame_cloud = reader.read_frame_points(slot)
+            consumed.append((reader.header.recording_id, int(frame_cloud.frame_index)))
+            pts = frame_cloud.xyz_model_in_bounds
             if len(pts) == 0:
                 continue
             if len(pts) > max_pts_per_frame:
                 sel = rng.choice(len(pts), size=max_pts_per_frame, replace=False)
                 pts = pts[sel]
             acc.append(pts)
+        self.last_norm_consumed_frames = consumed
         if not acc:
             raise ValueError("No in-bounds points found across sampled training frames for normalization.")
         merged = np.concatenate(acc, axis=0)
@@ -394,18 +541,26 @@ def compute_norm_params_from_paths(
     episode_paths: Sequence[str | Path],
     *,
     workspace: WorkspaceBounds | None = None,
+    frame_subset: dict[str, Sequence[int]] | None = None,
+    frame_subset_tsv: str | Path | None = None,
+    consumed_out_path: str | Path | None = None,
     n_sample: int = 200,
     max_pts_per_frame: int = 4000,
     seed: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Convenience entry point enforcing ``TRAINING_ROLES`` before computing normalization."""
+    """Convenience entry point enforcing ``TRAINING_ROLES`` and optional frame subset before normalization."""
     with ObjectEpisodeDataset(
         episode_paths,
         workspace=workspace,
         allowed_roles=tuple(sorted(TRAINING_ROLES)),
+        frame_subset=frame_subset,
+        frame_subset_tsv=frame_subset_tsv,
         context="compute_norm_params",
     ) as ds:
-        return ds.compute_norm_params(n_sample=n_sample, max_pts_per_frame=max_pts_per_frame, seed=seed)
+        mean, std = ds.compute_norm_params(n_sample=n_sample, max_pts_per_frame=max_pts_per_frame, seed=seed)
+        if consumed_out_path is not None:
+            write_frames_tsv(consumed_out_path, ds.last_norm_consumed_frames)
+        return mean, std
 
 
 def _select_views(
@@ -818,8 +973,11 @@ def _to_primitive(obj: Any) -> Any:
     return obj
 
 
-def capture_rng_state(step_rng: np.random.Generator | None = None) -> dict[str, Any]:
-    """Capture RNG states as primitive/tensor values compatible with ``weights_only=True``."""
+def capture_rng_state(
+    step_rng: np.random.Generator | None = None,
+    frame_sampler: FramePassSampler | None = None,
+) -> dict[str, Any]:
+    """Capture RNG and frame-pass sampler states as primitives compatible with ``weights_only=True``."""
     py_ver, py_inner, py_gauss = random.getstate()
     state: dict[str, Any] = {
         "python": [int(py_ver), list(py_inner), None if py_gauss is None else float(py_gauss)],
@@ -829,12 +987,15 @@ def capture_rng_state(step_rng: np.random.Generator | None = None) -> dict[str, 
         state["torch_cuda"] = torch.cuda.get_rng_state()
     if step_rng is not None:
         state["numpy_step_rng"] = _to_primitive(step_rng.bit_generator.state)
+    if frame_sampler is not None:
+        state["frame_sampler"] = frame_sampler.state_dict()
     return state
 
 
 def restore_rng_state(
     state: dict[str, Any] | None,
     step_rng: np.random.Generator | None = None,
+    frame_sampler: FramePassSampler | None = None,
 ) -> None:
     if not state:
         return
@@ -847,6 +1008,8 @@ def restore_rng_state(
         torch.cuda.set_rng_state(state["torch_cuda"].cpu())
     if step_rng is not None and "numpy_step_rng" in state:
         step_rng.bit_generator.state = state["numpy_step_rng"]
+    if frame_sampler is not None and "frame_sampler" in state:
+        frame_sampler.load_state_dict(state["frame_sampler"])
 
 
 def parameters_are_finite(codec: ObjectCodec) -> bool:
@@ -923,6 +1086,7 @@ def save_checkpoint(
     train_cfg: TrainConfig,
     completed_epoch: bool = True,
     step_rng: np.random.Generator | None = None,
+    frame_sampler: FramePassSampler | None = None,
     require_finite: bool = True,
 ) -> Path:
     """Atomically write a resumable, ``weights_only=True``-compatible checkpoint."""
@@ -947,7 +1111,7 @@ def save_checkpoint(
         "best_val_loss": float(best_val_loss),
         "pos_mean": [float(v) for v in np.asarray(pos_mean, dtype=np.float32).reshape(3)],
         "pos_std": [float(v) for v in np.asarray(pos_std, dtype=np.float32).reshape(3)],
-        "rng_state": capture_rng_state(step_rng),
+        "rng_state": capture_rng_state(step_rng, frame_sampler=frame_sampler),
     }
     torch.save(payload, tmp)
     os.replace(tmp, dst)
@@ -962,8 +1126,9 @@ def load_training_checkpoint(
     *,
     device: str | torch.device = "cuda",
     step_rng: np.random.Generator | None = None,
+    frame_sampler: FramePassSampler | None = None,
 ) -> dict[str, Any]:
-    """Restore model, head, optimizer, scheduler, counters, and RNG state using ``weights_only=True``."""
+    """Restore model, head, optimizer, scheduler, counters, and RNG/sampler state using ``weights_only=True``."""
     ck = torch.load(Path(path), map_location="cpu", weights_only=True)
     codec.vae.load_state_dict(ck["model_state_dict"])
     codec.head.load_state_dict(ck["seed_head_state_dict"])
@@ -974,7 +1139,7 @@ def load_training_checkpoint(
             if torch.is_tensor(v):
                 st[k] = v.to(device)
     scheduler.load_state_dict(ck["scheduler_state_dict"])
-    restore_rng_state(ck.get("rng_state"), step_rng=step_rng)
+    restore_rng_state(ck.get("rng_state"), step_rng=step_rng, frame_sampler=frame_sampler)
     return {
         "epoch": int(ck["epoch"]),
         "epoch_step": int(ck["epoch_step"]),
@@ -1112,6 +1277,7 @@ def train_loop(
     norm_params_path: str | Path | None = None,
     resume_path: str | Path | None = None,
     vgg_weights_path: str | Path | None = None,
+    train_frames_tsv: str | Path | None = None,
     on_update_hook: Callable[[dict[str, Any]], None] | None = None,
 ) -> Path:
     """Complete monitored, resumable training loop (invoked only after training authorization)."""
@@ -1127,9 +1293,19 @@ def train_loop(
     curve_path = out / "curve.tsv"
     ws = WorkspaceBounds.from_ranges(codec_cfg.x_range, codec_cfg.y_range, codec_cfg.z_range)
 
-    with ObjectEpisodeDataset(train_paths, workspace=ws, context="train_codec:train") as train_ds, ObjectEpisodeDataset(
-        val_paths or train_paths, workspace=ws, context="train_codec:val"
+    val_same_as_train = (not val_paths) or ([Path(p) for p in val_paths] == [Path(p) for p in train_paths])
+    with ObjectEpisodeDataset(
+        train_paths,
+        workspace=ws,
+        frame_subset_tsv=train_frames_tsv,
+        context="train_codec:train",
+    ) as train_ds, ObjectEpisodeDataset(
+        val_paths or train_paths,
+        workspace=ws,
+        frame_subset_tsv=train_frames_tsv if val_same_as_train else None,
+        context="train_codec:val",
     ) as val_ds:
+        write_frames_tsv(out / "training_frames.tsv", train_ds.allowed_frames())
         norm_file = Path(norm_params_path) if norm_params_path else out / "norm_params.npz"
         if norm_file.is_file():
             d = np.load(norm_file)
@@ -1137,6 +1313,7 @@ def train_loop(
         else:
             pos_mean, pos_std = train_ds.compute_norm_params(seed=0)
             np.savez(norm_file, pos_mean=pos_mean, pos_std=pos_std)
+            write_frames_tsv(out / "norm_frames.tsv", train_ds.last_norm_consumed_frames)
 
         codec = build_object_codec(codec_cfg, device=device)
         optimizer, scheduler = make_optimizer_and_scheduler(codec, train_cfg)
@@ -1150,6 +1327,8 @@ def train_loop(
                     "lpips_info": lpips_info,
                     "train_episodes": [str(p) for p in train_paths],
                     "val_episodes": [str(p) for p in (val_paths or train_paths)],
+                    "train_frames_tsv": str(train_frames_tsv) if train_frames_tsv is not None else None,
+                    "admitted_train_frame_count": len(train_ds),
                 },
                 indent=2,
             )
@@ -1158,6 +1337,7 @@ def train_loop(
         )
 
         step_rng = np.random.default_rng(train_cfg.seed)
+        frame_sampler = FramePassSampler(len(train_ds), seed=train_cfg.seed)
         start_epoch = 0
         start_epoch_step = 0
         global_step = 0
@@ -1171,7 +1351,13 @@ def train_loop(
                     r_path = ckpt_dir / "latest.pth"
             if r_path.is_file():
                 restored = load_training_checkpoint(
-                    r_path, codec, optimizer, scheduler, device=device, step_rng=step_rng
+                    r_path,
+                    codec,
+                    optimizer,
+                    scheduler,
+                    device=device,
+                    step_rng=step_rng,
+                    frame_sampler=frame_sampler,
                 )
                 pos_mean, pos_std = restored["pos_mean"], restored["pos_std"]
                 global_step = restored["global_step"]
@@ -1198,14 +1384,14 @@ def train_loop(
 
             for ep_step in range(ep_start_step, train_cfg.iters):
                 t0 = time.perf_counter()
-                ds_idx = int(step_rng.integers(0, len(train_ds)))
+                ds_idx, pass_index, pass_pos = frame_sampler.next()
                 sample_seed = int(step_rng.integers(0, 2**31 - 1))
                 consistency_seed = int(step_rng.integers(0, 2**31 - 1))
                 noise_seed = int(step_rng.integers(0, 2**31 - 1))
                 view_draw_seed = int(step_rng.integers(0, 2**31 - 1))
                 seed_choice_seed = int(step_rng.integers(0, 2**31 - 1))
 
-                pts, views, _ = train_ds.get_frame(ds_idx)
+                pts, views, reader_step = train_ds.get_frame(ds_idx)
                 ct = ColorTransform.from_seed(int(step_rng.integers(0, 2**31 - 1))) if train_cfg.color_aug else None
 
                 loss, comp = compute_step_loss(
@@ -1277,6 +1463,10 @@ def train_loop(
                     "epoch_step": ep_step,
                     "global_step": global_step,
                     "ds_idx": ds_idx,
+                    "recording_id": reader_step.header.recording_id,
+                    "frame_index": int(pts.frame_index),
+                    "pass_index": int(pass_index),
+                    "pass_pos": int(pass_pos),
                     "lr": float(optimizer.param_groups[0]["lr"]),
                     "grad_norm": float(grad_norm),
                     "loss_finite": loss_finite,
@@ -1313,6 +1503,7 @@ def train_loop(
                             train_cfg=train_cfg,
                             completed_epoch=False,
                             step_rng=step_rng,
+                            frame_sampler=frame_sampler,
                         )
                         save_checkpoint(
                             ckpt_dir / "latest.pth",
@@ -1328,6 +1519,7 @@ def train_loop(
                             train_cfg=train_cfg,
                             completed_epoch=False,
                             step_rng=step_rng,
+                            frame_sampler=frame_sampler,
                         )
 
             scheduler.step()
@@ -1403,6 +1595,7 @@ def train_loop(
                     train_cfg=train_cfg,
                     completed_epoch=True,
                     step_rng=step_rng,
+                    frame_sampler=frame_sampler,
                 )
                 save_checkpoint(
                     ckpt_dir / "latest.pth",
@@ -1418,6 +1611,7 @@ def train_loop(
                     train_cfg=train_cfg,
                     completed_epoch=True,
                     step_rng=step_rng,
+                    frame_sampler=frame_sampler,
                 )
                 if val_loss < best_val:
                     best_val = val_loss
@@ -1435,6 +1629,7 @@ def train_loop(
                         train_cfg=train_cfg,
                         completed_epoch=True,
                         step_rng=step_rng,
+                        frame_sampler=frame_sampler,
                     )
                 if (epoch + 1) % train_cfg.save_interval == 0:
                     save_checkpoint(
@@ -1451,6 +1646,7 @@ def train_loop(
                         train_cfg=train_cfg,
                         completed_epoch=True,
                         step_rng=step_rng,
+                        frame_sampler=frame_sampler,
                     )
 
     return ckpt_dir / "last_valid.pth"
@@ -1459,6 +1655,11 @@ def train_loop(
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Object-only autoencoder trainer and frozen gradient checker.")
     p.add_argument("--train-episodes", nargs="+", required=True, help="wsim_episode_v1 HDF5 training files")
+    p.add_argument(
+        "--train-frames-tsv",
+        default=None,
+        help="Optional TSV (recording_id, frame) restricting training and position statistics strictly to listed absolute frames (Update 10).",
+    )
     p.add_argument("--val-episodes", nargs="*", default=None, help="Optional validation wsim_episode_v1 HDF5 files")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--decoder-levels", type=int, choices=(2, 3), default=2)
@@ -1531,8 +1732,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.check_only:
         out = Path(args.out_dir)
         out.mkdir(parents=True, exist_ok=True)
-        with ObjectEpisodeDataset(args.train_episodes, workspace=ws, context="train_codec:check_only") as ds:
+        with ObjectEpisodeDataset(
+            args.train_episodes,
+            workspace=ws,
+            frame_subset_tsv=args.train_frames_tsv,
+            context="train_codec:check_only",
+        ) as ds:
+            write_frames_tsv(out / "training_frames.tsv", ds.allowed_frames())
             pos_mean, pos_std = ds.compute_norm_params(seed=0)
+            write_frames_tsv(out / "norm_frames.tsv", ds.last_norm_consumed_frames)
             pts, views, _ = ds.get_frame(0)
         codec = build_object_codec(codec_cfg, device=args.device)
         lpips_fn, lpips_info = load_local_vgg_lpips(args.device, vgg_weights_path=args.vgg_weights)
@@ -1567,6 +1775,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         norm_params_path=args.norm_params,
         resume_path=args.resume,
         vgg_weights_path=args.vgg_weights,
+        train_frames_tsv=args.train_frames_tsv,
     )
     return 0
 

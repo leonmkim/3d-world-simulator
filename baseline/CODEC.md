@@ -193,17 +193,29 @@ implicit downloads, AlexNet, or synthetic substitutes.
   joint training (`particle_weight=0.3`). Batch size `1`, AdamW (`lr=2e-4`,
   `min_lr=1e-5`, `weight_decay=1e-4`, 2-epoch warmup + cosine epoch scheduler,
   gradient clip `10.0`).
-- **Pre-step finite checks, `last_valid.pth`, and `curve.tsv` (Update 6):**
-  Before every `optimizer.step()`, `check_step_finite` verifies finite loss,
-  finite scalar components, finite parameter gradients, and finite clipped
-  gradient norm. Non-finite steps never step the optimizer, never overwrite
-  `last_valid.pth`, and stop fail-closed once `max_nonfinite_steps` (default `1`)
-  is reached. Every update appends one row to `curve.tsv` including all loss
-  terms, `grad_norm`, `loss_finite`, `grad_finite`, `stepped`, `empty_head`,
-  `used_gt_seeds`, `sample_seed`, `consistency_seed`, `view_draw_seed`,
-  `noise_std`, and `update_time_s`. Checkpoints store Python, PyTorch CPU/CUDA,
-  and NumPy `step_rng` states as `weights_only=True`-compatible primitives so
-  `--resume auto` continues deterministically from `last_valid.pth`.
+- **Pre-step finite checks, `last_valid.pth`, frame-pass sampling, subset TSV, and `curve.tsv` (Updates 6, 9, 10):**
+  - `FramePassSampler` draws admitted frames without replacement across all
+    training frames and reshuffles on wrap using a deterministic permutation
+    seeded by `(seed, pass_index)`. Its state (`pass_index`, `cursor`) is stored
+    in `rng_state["frame_sampler"]` (`weights_only=True` safe) so resumed runs
+    continue the exact same frame order.
+  - `--train-frames-tsv <path>` accepts a TSV (`recording_id`, `frame`)
+    restricting both training and position statistics (`compute_norm_params`)
+    strictly to listed absolute frames so frames outside the list are never
+    read. Without it, all admitted frames of `--train-episodes` are used. The
+    trainer writes `training_frames.tsv` and `norm_frames.tsv` and logs
+    `recording_id`, `frame_index`, `pass_index`, and `pass_pos` per update in
+    `curve.tsv`.
+  - Before every `optimizer.step()`, `check_step_finite` verifies finite loss,
+    finite scalar components, finite parameter gradients, and finite clipped
+    gradient norm. Non-finite steps never step the optimizer, never overwrite
+    `last_valid.pth`, and stop fail-closed once `max_nonfinite_steps` (default `1`)
+    is reached. Every update appends one row to `curve.tsv` including all loss
+    terms, `grad_norm`, `loss_finite`, `grad_finite`, `stepped`, `empty_head`,
+    `used_gt_seeds`, `sample_seed`, `consistency_seed`, `view_draw_seed`,
+    `noise_std`, and `update_time_s`. Checkpoints store Python, PyTorch CPU/CUDA,
+    NumPy `step_rng`, and `FramePassSampler` states as `weights_only=True`-compatible
+    primitives so `--resume auto` continues deterministically from `last_valid.pth`.
 - **Inference decode & counts (Update 7):** `decode_object` validates raw
   finiteness and positive scales before applying `scale.max() <= 0.02` m
   (inclusive) and `opacity > 0.003` (strict) once, converting signed color once

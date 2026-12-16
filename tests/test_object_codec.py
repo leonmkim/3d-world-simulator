@@ -61,6 +61,7 @@ from baseline.train_codec import (
     CURVE_COLUMNS,
     DEFAULT_RENDER_OBJ_ALPHA,
     DEFAULT_RENDER_OBJ_BAND_PX,
+    FramePassSampler,
     ObjectEpisodeDataset,
     TrainConfig,
     append_curve_row,
@@ -69,12 +70,14 @@ from baseline.train_codec import (
     compute_norm_params_from_paths,
     compute_step_loss,
     find_local_vgg16_weights,
+    load_frame_subset_tsv,
     load_local_vgg_lpips,
     load_training_checkpoint,
     make_optimizer_and_scheduler,
     phase_schedule,
     run_frozen_gradient_check,
     save_checkpoint,
+    write_frames_tsv,
 )
 from deform360.model import BOUNDS as DEFORM360_BOUNDS
 from models.gsplat_render_loss import render_depth_loss, render_gaussians, render_round_loss
@@ -848,3 +851,160 @@ def test_geometry_only_finite_checks_curve_tsv_and_deterministic_restart(tmp_pat
     # Verify original last_valid.pth is still intact and readable!
     _, pm3, ps3, _ = load_object_codec_checkpoint(ckpt_path, device=DEVICE)
     assert np.allclose(pm3, pm) and np.allclose(ps3, ps)
+
+
+def test_frame_pass_sampler_two_passes_and_resume_continuation(tmp_path: Path):
+    """Update 9: draw without replacement, reshuffle per pass from (seed, pass), exact count=2 over two passes,
+    and bit-exact continuation after checkpoint restore."""
+    N = 11
+    sampler = FramePassSampler(N, seed=1701)
+    draws_two_passes = [sampler.next() for _ in range(2 * N)]
+
+    pass0 = [idx for idx, p, _ in draws_two_passes[:N]]
+    pass1 = [idx for idx, p, _ in draws_two_passes[N:]]
+    assert [p for _, p, _ in draws_two_passes[:N]] == [0] * N
+    assert [p for _, p, _ in draws_two_passes[N:]] == [1] * N
+    assert sorted(pass0) == list(range(N))
+    assert sorted(pass1) == list(range(N))
+    assert pass0 != pass1  # reshuffled on wrap
+
+    # Every frame appears exactly twice over two full passes.
+    counts = np.bincount([idx for idx, _, _ in draws_two_passes], minlength=N)
+    assert counts.tolist() == [2] * N
+
+    # Reproducibility from (seed, pass_index).
+    sampler_dup = FramePassSampler(N, seed=1701)
+    assert [sampler_dup.next() for _ in range(2 * N)] == draws_two_passes
+
+    # Save checkpoint mid-pass (after 4 draws), restore into fresh sampler + codec/opt/sched, and continue through wrap.
+    s_before = FramePassSampler(N, seed=1701)
+    prefix = [s_before.next() for _ in range(4)]
+    codec = build_object_codec(CodecConfig(decoder_levels=2), device="cpu")
+    tcfg = TrainConfig(n_epochs=4, iters=5, seed=1701)
+    opt, sched = make_optimizer_and_scheduler(codec, tcfg)
+    rng_before = np.random.default_rng(1701)
+    ckpt = save_checkpoint(
+        tmp_path / "resume_sampler.pth",
+        codec,
+        opt,
+        sched,
+        epoch=0,
+        epoch_step=3,
+        global_step=4,
+        best_val_loss=float("inf"),
+        pos_mean=np.zeros(3, np.float32),
+        pos_std=np.ones(3, np.float32),
+        train_cfg=tcfg,
+        completed_epoch=False,
+        step_rng=rng_before,
+        frame_sampler=s_before,
+    )
+    expected_tail = [s_before.next() for _ in range(2 * N - 4)]
+
+    codec2 = build_object_codec(CodecConfig(decoder_levels=2), device="cpu")
+    opt2, sched2 = make_optimizer_and_scheduler(codec2, tcfg)
+    rng_after = np.random.default_rng(0)
+    s_resumed = FramePassSampler(N, seed=999)
+    load_training_checkpoint(ckpt, codec2, opt2, sched2, device="cpu", step_rng=rng_after, frame_sampler=s_resumed)
+    resumed_tail = [s_resumed.next() for _ in range(2 * N - 4)]
+    assert resumed_tail == expected_tail
+    assert prefix + resumed_tail == draws_two_passes
+
+
+def test_explicit_training_frame_subset_tsv_belt_like_never_reads_outside(tmp_path: Path):
+    """Update 10: belt-like 20-frame file [600..620) with explicit 8-frame TSV; frames outside the list
+    are never read during normalization or training draws, and consumed indices are written out."""
+    belt_ep = _write_synthetic_episode(
+        tmp_path / "belt_185424.h5",
+        role="development_train",
+        source="inlab_robot",
+        recording_id="session_20261111_185424_752457",
+        object_id="",
+        first_frame=600,
+        split_frame=620,
+        end_frame=620,
+        observation_stop=620,
+    )
+    allowed_frames = [600, 601, 602, 603, 605, 607, 609, 611]
+    held_out_or_omitted = set(range(600, 620)) - set(allowed_frames)
+    subset_tsv = tmp_path / "belt_8frames.tsv"
+    write_frames_tsv(subset_tsv, [("session_20261111_185424_752457", f) for f in allowed_frames])
+
+    parsed = load_frame_subset_tsv(subset_tsv)
+    assert parsed == {"session_20261111_185424_752457": allowed_frames}
+
+    # Without subset TSV: all 20 frames are admitted.
+    with ObjectEpisodeDataset([belt_ep]) as ds_all:
+        assert len(ds_all) == 20
+
+    # With subset TSV: instrument reader methods to verify zero reads outside allowed_frames.
+    read_point_frames: list[int] = []
+    read_view_frames: list[int] = []
+    with ObjectEpisodeDataset([belt_ep], frame_subset_tsv=subset_tsv) as ds:
+        assert len(ds) == 8
+        assert ds.allowed_frames() == [("session_20261111_185424_752457", f) for f in allowed_frames]
+
+        reader = ds.readers[0]
+        orig_pts = reader.read_frame_points
+        orig_views = reader.read_frame_render_views
+
+        def tracked_pts(slot: int):
+            f_idx = int(reader.frame_indices[slot])
+            read_point_frames.append(f_idx)
+            return orig_pts(slot)
+
+        def tracked_views(slot: int):
+            f_idx = int(reader.frame_indices[slot])
+            read_view_frames.append(f_idx)
+            return orig_views(slot)
+
+        reader.read_frame_points = tracked_pts  # type: ignore[method-assign]
+        reader.read_frame_render_views = tracked_views  # type: ignore[method-assign]
+
+        pm, ps = ds.compute_norm_params(seed=0)
+        assert np.isfinite(pm).all() and np.isfinite(ps).all()
+        norm_out = tmp_path / "norm_frames.tsv"
+        write_frames_tsv(norm_out, ds.last_norm_consumed_frames)
+        assert sorted(f for _, f in ds.last_norm_consumed_frames) == allowed_frames
+
+        sampler = FramePassSampler(len(ds), seed=1701)
+        curve_path = tmp_path / "belt_curve.tsv"
+        drawn_abs: list[int] = []
+        for step_i in range(1, 2 * len(ds) + 1):
+            ds_idx, pass_idx, pass_pos = sampler.next()
+            pts, _, r_step = ds.get_frame(ds_idx)
+            drawn_abs.append(pts.frame_index)
+            append_curve_row(
+                curve_path,
+                {
+                    "global_step": step_i,
+                    "epoch": 0,
+                    "epoch_step": step_i - 1,
+                    "phase": "phase_a_voxel",
+                    "recording_id": r_step.header.recording_id,
+                    "frame_index": pts.frame_index,
+                    "pass_index": pass_idx,
+                    "pass_pos": pass_pos,
+                    "update_time_s": 0.01,
+                },
+            )
+
+    assert set(read_point_frames).issubset(set(allowed_frames))
+    assert set(read_view_frames).issubset(set(allowed_frames))
+    assert set(read_point_frames).isdisjoint(held_out_or_omitted)
+    assert set(read_view_frames).isdisjoint(held_out_or_omitted)
+    assert sorted(drawn_abs[:8]) == allowed_frames
+    assert sorted(drawn_abs[8:]) == allowed_frames
+    # Verify written norm_frames.tsv and curve.tsv contain the exact consumed indices.
+    assert load_frame_subset_tsv(norm_out)["session_20261111_185424_752457"]
+    curve_lines = curve_path.read_text(encoding="utf-8").strip().splitlines()
+    hdr = curve_lines[0].split("\t")
+    assert "recording_id" in hdr and "frame_index" in hdr and "pass_index" in hdr
+    logged_frames = [int(ln.split("\t")[hdr.index("frame_index")]) for ln in curve_lines[1:]]
+    assert logged_frames == drawn_abs
+
+    # Unlisted recording must fail closed when a subset TSV is supplied.
+    other_tsv = tmp_path / "other.tsv"
+    write_frames_tsv(other_tsv, [("unrelated_recording", 0)])
+    with pytest.raises(EpisodeAccessError, match="absent from the explicit frame subset TSV"):
+        ObjectEpisodeDataset([belt_ep], frame_subset_tsv=other_tsv)
