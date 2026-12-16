@@ -1582,6 +1582,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--width", type=int, default=176)
     parser.add_argument("--workspace-min", type=float, nargs=3, default=None)
     parser.add_argument("--workspace-max", type=float, nargs=3, default=None)
+    parser.add_argument(
+        "--rebind-workspace",
+        action="store_true",
+        help="Explicitly allow rebinding the dynamics model to another workspace (e.g. from --true-history file attributes).",
+    )
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--out-latents", required=True, help="Output HDF5 path for rolled-out latents.")
@@ -1606,11 +1611,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("--true-history requires start_rule='five_real_seed'.")
         ws_min = args.workspace_min
         ws_max = args.workspace_max
-        if ws_min is None:
-            with h5py.File(args.true_history, "r") as hf:
-                if "workspace_min_m" in hf.attrs and "workspace_max_m" in hf.attrs:
-                    ws_min = np.asarray(hf.attrs["workspace_min_m"], dtype=np.float32)
-                    ws_max = np.asarray(hf.attrs["workspace_max_m"], dtype=np.float32)
+        file_ws_min = file_ws_max = None
+        with h5py.File(args.true_history, "r") as hf:
+            if "workspace_min_m" in hf.attrs and "workspace_max_m" in hf.attrs:
+                file_ws_min = np.asarray(hf.attrs["workspace_min_m"], dtype=np.float32)
+                file_ws_max = np.asarray(hf.attrs["workspace_max_m"], dtype=np.float32)
+        if ws_min is None and args.rebind_workspace:
+            if file_ws_min is None or file_ws_max is None:
+                raise ValueError(
+                    f"--rebind-workspace requires workspace_min_m/workspace_max_m attributes in {args.true_history} "
+                    "or explicit --workspace-min/--workspace-max."
+                )
+            ws_min, ws_max = file_ws_min, file_ws_max
         model, mean, std = load_frozen_dynamics(
             args.checkpoint,
             width=args.width,
@@ -1620,6 +1632,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             workspace_max_m=ws_max,
             device=args.device,
         )
+        if ws_min is None and file_ws_min is not None and file_ws_max is not None:
+            model_lo = model.lo.detach().cpu().numpy().astype(np.float32)
+            model_hi = (model_lo + model.vs.detach().cpu().numpy().astype(np.float32) * float(GRID)).astype(np.float32)
+            if not (np.allclose(model_lo, file_ws_min, atol=1e-5) and np.allclose(model_hi, file_ws_max, atol=1e-5)):
+                raise ValueError(
+                    f"Refusing --true-history {args.true_history}: file workspace ({file_ws_min.tolist()}, "
+                    f"{file_ws_max.tolist()}) differs from model workspace ({model_lo.tolist()}, {model_hi.tolist()}). "
+                    "Pass --rebind-workspace or explicit --workspace-min/--workspace-max to rebind."
+                )
         result = run_true_history_from_file(
             args.true_history,
             model=model,

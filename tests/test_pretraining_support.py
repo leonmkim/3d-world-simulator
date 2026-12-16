@@ -44,6 +44,7 @@ from baseline.rollout import (
     LabWorkspaceSpec,
     bind_workspace,
     load_frozen_dynamics,
+    main as rollout_main,
     restricted_load_dynamics_checkpoint,
     verify_lab_workspace_binding,
 )
@@ -63,6 +64,7 @@ from baseline.train_codec import (
     apply_phase_freeze,
     compute_norm_params_from_paths,
     iter_epoch_prepared_steps,
+    load_episode_paths_and_digests,
     load_episode_paths_file,
     load_init_weights_checkpoint,
     load_training_checkpoint,
@@ -74,6 +76,8 @@ from baseline.train_codec import (
 from baseline.train_dynamics import (
     DeterministicWrapBatchSampler,
     MonitoredSegmentDataset,
+    _check_dataset_identity_match,
+    _extract_and_validate_restart_state,
     compute_segment_dataset_identity,
     load_parent_dynamics_init,
     run_monitored_dynamics_training,
@@ -469,8 +473,8 @@ def test_codec_phase_plans_lrs_init_from_and_resume_refusal(tmp_path: Path) -> N
         assert restored["global_step"] == 500
         assert fs_ok.cursor == 1
 
-        # --resume on different dataset with SAME frame count MUST refuse clearly
-        with pytest.raises(ValueError, match="different training dataset"):
+        # --resume on different dataset with SAME frame count MUST refuse clearly naming the differing file
+        with pytest.raises(ValueError, match="ep_b.h5"):
             load_training_checkpoint(
                 ckpt_path,
                 c_res,
@@ -481,8 +485,8 @@ def test_codec_phase_plans_lrs_init_from_and_resume_refusal(tmp_path: Path) -> N
                 expected_dataset_identity=ds_b.dataset_identity(),
             )
 
-        # --resume on different dataset with DIFFERENT frame count MUST refuse clearly
-        with pytest.raises(ValueError, match="different training dataset"):
+        # --resume on different dataset with DIFFERENT frame count MUST refuse clearly naming the differing file
+        with pytest.raises(ValueError, match="ep_c.h5"):
             load_training_checkpoint(
                 ckpt_path,
                 c_res,
@@ -809,8 +813,8 @@ def test_codec_init_from_frozen_encoder_and_joint_only_gpu(tmp_path: Path) -> No
     dec_params_before = {k: v.detach().cpu().clone() for k, v in parent_codec.vae.decoder.named_parameters()}
     head_params_before = {k: v.detach().cpu().clone() for k, v in parent_codec.head.named_parameters()}
 
-    # 1. --resume on different episode MUST fail
-    with pytest.raises(ValueError, match="different training dataset"):
+    # 1. --resume on different episode MUST fail naming the differing file
+    with pytest.raises(ValueError, match="ep_adapt.h5"):
         train_loop(
             [ep_adapt],
             [ep_adapt],
@@ -926,8 +930,8 @@ def test_dynamics_wrapper_init_from_checkpoints_rebind_and_resume_gpu(tmp_path: 
     clip_mean, clip_std = compute_action_norm_from_segments(seg_clip, seq_len=11)
     assert not np.allclose(p_mean[:3], clip_mean[:3], atol=1e-3)
 
-    # 2. --resume on different segment dir MUST refuse
-    with pytest.raises(ValueError, match="different segment dataset"):
+    # 2. --resume on different segment dir MUST refuse naming the differing file
+    with pytest.raises(ValueError, match="segment_00000.h5"):
         run_monitored_dynamics_training(
             latent_dir=seg_clip,
             val_latent_dir=seg_clip,
@@ -972,13 +976,14 @@ def test_dynamics_wrapper_init_from_checkpoints_rebind_and_resume_gpu(tmp_path: 
     assert np.array_equal(a_norm["action_mean"], p_mean)
     assert np.array_equal(a_norm["action_std"], p_std)
 
-    # Update-count checkpoints (including mid-epoch 2 and 5) exist & load with weights_only=True
+    # Update-count checkpoints (including mid-epoch 2 and 5) exist as single atomic files & load with weights_only=True
     for upd in (2, 5, 8):
         u_path = out_adapt / "checkpoints" / f"update_{upd:06d}.pth"
         assert u_path.is_file()
-        assert u_path.with_suffix(".restart_state.pt").is_file()
+        assert not u_path.with_suffix(".restart_state.pt").exists()
         ck = restricted_load_dynamics_checkpoint(u_path)
         assert ck["global_step"] == upd
+        assert ck["restart_state"]["global_step"] == upd
         assert np.array_equal(ck["action_mean"], p_mean)
         assert np.array_equal(ck["action_std"], p_std)
         assert np.allclose(ck["model_state_dict"]["lo"].numpy(), LAB_LO, atol=1e-5)
@@ -1017,3 +1022,240 @@ def test_dynamics_wrapper_init_from_checkpoints_rebind_and_resume_gpu(tmp_path: 
         workspace_max_m=LAB_HI,
     )
     assert res_cont["global_step"] == 12
+
+
+# ---------------------------------------------------------------------------
+# 5. Audit R1 reproductions (M1, M2, M3, and true-history workspace guard)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_m1_same_labels_different_files_refused_and_manifest_fast_path(tmp_path: Path) -> None:
+    # Codec M1 reproduction: two episodes with IDENTICAL recording_id and frame indices,
+    # differing only in actual HDF5 file contents (like WAFT vs ZED depth products for 185424).
+    ep_waft = _write_synthetic_episode(tmp_path / "waft" / "episode.h5", recording_id="185424", num_frames=4, seed=101)
+    ep_zed = _write_synthetic_episode(tmp_path / "zed" / "episode.h5", recording_id="185424", num_frames=4, seed=202)
+    with ObjectEpisodeDataset([ep_waft]) as ds_w, ObjectEpisodeDataset([ep_zed]) as ds_z:
+        id_w = ds_w.dataset_identity()
+        id_z = ds_z.dataset_identity()
+        assert id_w["frame_list_sha256"] == id_z["frame_list_sha256"]
+        assert id_w["input_files_sha256"] != id_z["input_files_sha256"]
+        assert id_w["input_files"][0]["source"] == "file_sha256"
+
+    cfg = CodecConfig.from_workspace(DEFORM_LO, DEFORM_HI, decoder_levels=2, grid=(4, 4, 4))
+    codec = build_object_codec(cfg, device="cpu")
+    tcfg = TrainConfig(n_epochs=10, iters=2)
+    opt, sched = make_optimizer_and_scheduler(codec, tcfg)
+    ckpt = save_checkpoint(
+        tmp_path / "waft.pth",
+        codec,
+        opt,
+        sched,
+        epoch=1,
+        epoch_step=1,
+        global_step=4,
+        best_val_loss=0.5,
+        pos_mean=np.array([0.2, -0.1, 0.05], dtype=np.float32),
+        pos_std=np.array([0.1, 0.1, 0.1], dtype=np.float32),
+        train_cfg=tcfg,
+        dataset_identity=id_w,
+    )
+    with pytest.raises(ValueError, match="zed/episode.h5"):
+        load_training_checkpoint(ckpt, codec, opt, sched, device="cpu", expected_dataset_identity=id_z)
+
+    # Manifest fast path uses precomputed TSV sha256 without hashing file contents and checks byte size
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text(
+        f"path\tbytes\tsha256\n{ep_waft}\t{ep_waft.stat().st_size}\t{'a' * 64}\n",
+        encoding="utf-8",
+    )
+    paths_m, digests_m = load_episode_paths_and_digests(manifest)
+    with ObjectEpisodeDataset(paths_m, manifest_digests=digests_m) as ds_m:
+        id_m = ds_m.dataset_identity()
+        assert id_m["input_files"][0]["source"] == "manifest"
+        assert id_m["input_files"][0]["sha256"] == "a" * 64
+
+    bad_manifest = tmp_path / "bad_manifest.tsv"
+    bad_manifest.write_text(
+        f"path\tbytes\tsha256\n{ep_waft}\t{ep_waft.stat().st_size + 1}\t{'a' * 64}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="byte size mismatch"):
+        load_episode_paths_and_digests(bad_manifest)
+
+    # Motion M1 reproduction: two segment directories with IDENTICAL filename, uuid, and num_frames
+    # but different latents (two different encoders for the same interaction, e.g. T4 Recipe B).
+    seg_enc1 = tmp_path / "seg_enc1"
+    seg_enc2 = tmp_path / "seg_enc2"
+    _write_synthetic_segment(seg_enc1 / "segment_00000.h5", num_frames=24, uuid="001-rope/episode_3", seed=1)
+    _write_synthetic_segment(seg_enc2 / "segment_00000.h5", num_frames=24, uuid="001-rope/episode_3", seed=2)
+    id_s1 = compute_segment_dataset_identity(seg_enc1, seq_len=11)
+    id_s2 = compute_segment_dataset_identity(seg_enc2, seq_len=11)
+    assert id_s1["manifest_sha256"] == id_s2["manifest_sha256"]
+    assert id_s1["input_files_sha256"] != id_s2["input_files_sha256"]
+    with pytest.raises(ValueError, match="segment_00000.h5"):
+        _check_dataset_identity_match(id_s1, id_s2, ckpt_path=tmp_path / "parent.pth")
+
+    # Segment manifest fast path via outputs.tsv uses manifest digests directly
+    s_file = seg_enc1 / "segment_00000.h5"
+    (seg_enc1 / "outputs.tsv").write_text(
+        f"path\trole\trecording_id\tbytes\tsha256\nsegment_00000.h5\tdevelopment_train\t001-rope/episode_3\t{s_file.stat().st_size}\t{'b' * 64}\n",
+        encoding="utf-8",
+    )
+    id_s1_m = compute_segment_dataset_identity(seg_enc1, seq_len=11)
+    assert id_s1_m["input_files"][0]["source"] == "manifest"
+    assert id_s1_m["input_files"][0]["sha256"] == "b" * 64
+
+
+def test_audit_m2_and_m3_dynamics_resume_fresh_dir_and_atomic_pair_cpu(tmp_path: Path) -> None:
+    """Reproduce auditor M2 (fresh-dir resume action stats) and M3 (torn rolling pair) on CPU."""
+    import csv
+    import inspect
+    from unittest.mock import patch
+    from deform360 import train as upstream
+
+    seg_dir = tmp_path / "segs"
+    _write_synthetic_segment(seg_dir / "segment_00000.h5", num_frames=24, uuid="001-rope/episode_3", action_offset=0.05, seed=7)
+
+    parent = tmp_path / "parent.pth"
+    amean = np.linspace(-0.40, 0.70, ACTION_DIM).astype(np.float32)
+    astd = np.linspace(0.30, 1.30, ACTION_DIM).astype(np.float32)
+    amean[-1], astd[-1] = 0.0, 1.0
+    m = SpatialCoarse(8)
+    m.set_action_norm(amean, astd)
+    torch.save({"model_state_dict": m.state_dict(), "action_mean": amean, "action_std": astd, "epoch": 10}, parent)
+
+    def light_forward(self, z, act, noise, anchor, anchor_act):
+        return z[:, 4] * 0.98 + anchor[:, 0] * 0.02 + self.out.weight.mean() + noise[:, :5].mean() * 0.01
+
+    import types
+    orig_main = upstream.main
+    src = inspect.getsource(orig_main)
+    assert 'device, out = "cuda",' in src
+    ns = dict(upstream.__dict__)
+    exec(compile(src.replace('device, out = "cuda",', 'device, out = "cpu",'), upstream.__file__, "exec"), ns)
+    cpu_main = types.FunctionType(ns["main"].__code__, upstream.__dict__, "main")
+
+    common = dict(
+        latent_dir=seg_dir,
+        val_latent_dir=seg_dir,
+        width=8,
+        lr=1e-5,
+        min_lr=1e-5,
+        batch_size=2,
+        iters=2,
+        val_iters=1,
+        num_workers=0,
+        save_interval=1,
+        seed=1701,
+    )
+    adapt_out = tmp_path / "adapt"
+    resume_fresh_out = tmp_path / "resume_fresh"
+    conflict_out = tmp_path / "resume_conflict"
+
+    with patch.object(upstream, "main", cpu_main), patch.object(SpatialCoarse, "forward", light_forward):
+        # 1. Fresh adaptation from parent (1 epoch, 2 updates)
+        run_monitored_dynamics_training(
+            out_dir=adapt_out, init_from=parent, fixed_ar=5, n_epochs=1, checkpoint_updates=[1, 2], **common
+        )
+        # Verify single atomic checkpoint (embedded restart_state, no separate rolling sidecar)
+        assert not (adapt_out / "checkpoints" / "last_valid.restart_state.pt").exists()
+        ck_adapt = restricted_load_dynamics_checkpoint(adapt_out / "checkpoints" / "last_valid.pth")
+        assert ck_adapt["restart_state"]["epoch"] == 0 and ck_adapt["restart_state"]["global_step"] == 2
+
+        # 2. M2: Resume into a FRESH output directory must preserve parent action stats in datasets & new checkpoints
+        run_monitored_dynamics_training(
+            out_dir=resume_fresh_out,
+            resume=adapt_out / "checkpoints" / "last_valid.pth",
+            fixed_ar=5,
+            n_epochs=2,
+            **common,
+        )
+        ck_final = restricted_load_dynamics_checkpoint(resume_fresh_out / "checkpoints" / "latest.pth")
+        assert np.array_equal(ck_final["action_mean"], amean)
+        assert np.array_equal(ck_final["action_std"], astd)
+        assert np.array_equal(ck_final["model_state_dict"]["action_mean"].numpy(), amean)
+        assert np.array_equal(ck_final["model_state_dict"]["action_std"].numpy(), astd)
+        fresh_norm = np.load(resume_fresh_out / "action_norm_params.npz")
+        assert np.array_equal(fresh_norm["action_mean"], amean)
+        assert np.array_equal(fresh_norm["action_std"], astd)
+
+        # 3. M2: Conflicting action_norm_params.npz in target output directory MUST be refused
+        conflict_out.mkdir(parents=True, exist_ok=True)
+        np.savez(conflict_out / "action_norm_params.npz", action_mean=amean + 0.5, action_std=astd)
+        with pytest.raises(ValueError, match="disagrees with the checkpoint's action statistics"):
+            run_monitored_dynamics_training(
+                out_dir=conflict_out,
+                resume=adapt_out / "checkpoints" / "last_valid.pth",
+                fixed_ar=5,
+                n_epochs=2,
+                **common,
+            )
+
+        # 4. M3: Torn legacy pair (epoch 1 model without embedded restart_state + epoch 0 sidecar) MUST be refused
+        torn_out = tmp_path / "torn_legacy"
+        torn_ck = torn_out / "checkpoints"
+        torn_ck.mkdir(parents=True, exist_ok=True)
+        legacy_model_ck = dict(ck_final)
+        legacy_model_ck.pop("restart_state", None)
+        torch.save(legacy_model_ck, torn_ck / "last_valid.pth")
+        torch.save(ck_adapt["restart_state"], torn_ck / "last_valid.restart_state.pt")
+        with pytest.raises(ValueError, match="disagrees with sidecar"):
+            _extract_and_validate_restart_state(legacy_model_ck, torn_ck / "last_valid.pth")
+        with pytest.raises(ValueError, match="consistent model/restart_state pair"):
+            run_monitored_dynamics_training(out_dir=torn_out, resume="auto", fixed_ar=5, n_epochs=3, **common)
+
+        # 5. M3: Atomic single-file checkpoint continues at exact epoch 2 / step 5 even if a stale sidecar is dropped next to it
+        atomic_out = tmp_path / "atomic_continue"
+        atomic_ck = atomic_out / "checkpoints"
+        atomic_ck.mkdir(parents=True, exist_ok=True)
+        torch.save(ck_final, atomic_ck / "last_valid.pth")
+        torch.save(ck_adapt["restart_state"], atomic_ck / "last_valid.restart_state.pt")  # stale external file ignored
+        run_monitored_dynamics_training(out_dir=atomic_out, resume="auto", fixed_ar=5, n_epochs=3, **common)
+        with (atomic_out / "draws.tsv").open("r", encoding="utf-8") as fh:
+            first_row = next(csv.DictReader(fh, delimiter="\t"))
+        assert (int(first_row["global_step"]), int(first_row["epoch"])) == (5, 2)
+
+
+def test_audit_true_history_rollout_refuses_implicit_workspace_rebind(tmp_path: Path) -> None:
+    # Save a Deform360 dynamics checkpoint and a development_reference latent file with Lab workspace attrs.
+    dyn = SpatialCoarse(width=8)
+    amean = np.zeros(ACTION_DIM, dtype=np.float32)
+    astd = np.ones(ACTION_DIM, dtype=np.float32)
+    dyn.set_action_norm(amean, astd)
+    ckpt = tmp_path / "deform_dyn.pth"
+    torch.save({"model_state_dict": dyn.state_dict(), "action_mean": amean, "action_std": astd, "epoch": 0, "args": {"width": 8}}, ckpt)
+
+    ref_h5 = tmp_path / "lab_dev_ref_latents.h5"
+    T = 7
+    with h5py.File(ref_h5, "w") as f:
+        f.create_dataset("z", data=np.zeros((T, 1, 8, GRID, GRID, GRID), dtype=np.float16))
+        f.create_dataset("raw_frame", data=np.arange(T, dtype=np.int64))
+        grip = np.zeros((T, 1, 5, 3), dtype=np.float32)
+        grip[:, 0, 1:4] = np.eye(3, dtype=np.float32)
+        f.create_dataset("gripper", data=grip)
+        f.create_dataset("model_T_world", data=np.eye(4, dtype=np.float64))
+        f.attrs["role"] = "development_reference"
+        f.attrs["case_id"] = ""
+        f.attrs["pose_kind"] = "lab_pad"
+        f.attrs["workspace_min_m"] = LAB_LO
+        f.attrs["workspace_max_m"] = LAB_HI
+
+    # Without explicit --rebind-workspace or --workspace-min/--workspace-max: MUST refuse
+    with pytest.raises(ValueError, match="Pass --rebind-workspace"):
+        rollout_main([
+            "--checkpoint", str(ckpt),
+            "--true-history", str(ref_h5),
+            "--out-latents", str(tmp_path / "refused_out.h5"),
+            "--device", "cpu",
+        ])
+
+    # With explicit --rebind-workspace: succeeds cleanly
+    rc = rollout_main([
+        "--checkpoint", str(ckpt),
+        "--true-history", str(ref_h5),
+        "--rebind-workspace",
+        "--out-latents", str(tmp_path / "rebound_out.h5"),
+        "--device", "cpu",
+    ])
+    assert rc == 0
+    assert (tmp_path / "rebound_out.h5").is_file()
