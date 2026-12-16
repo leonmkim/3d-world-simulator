@@ -1580,12 +1580,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--seed", type=int, default=0, help="Rollout generator seed reset before the first target step.")
     parser.add_argument("--width", type=int, default=176)
+    parser.add_argument("--workspace-min", type=float, nargs=3, default=None)
+    parser.add_argument("--workspace-max", type=float, nargs=3, default=None)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--out-latents", required=True, help="Output HDF5 path for rolled-out latents.")
     parser.add_argument("--out-trace", default=None, help="Optional TSV path for per-step action trace.")
     parser.add_argument("--out-noise-log", default=None, help="Optional TSV path for recorded history-noise draws.")
     args = parser.parse_args(argv)
+
+    if (args.workspace_min is None) != (args.workspace_max is None):
+        raise ValueError("Both --workspace-min and --workspace-max must be provided together.")
 
     amean = astd = None
     if args.action_norm is not None:
@@ -1599,8 +1604,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("--true-history cannot be combined with --seed-latents or --seed-episode.")
         if args.start_rule != START_RULE_FIVE_FRAME:
             raise ValueError("--true-history requires start_rule='five_real_seed'.")
+        ws_min = args.workspace_min
+        ws_max = args.workspace_max
+        if ws_min is None:
+            with h5py.File(args.true_history, "r") as hf:
+                if "workspace_min_m" in hf.attrs and "workspace_max_m" in hf.attrs:
+                    ws_min = np.asarray(hf.attrs["workspace_min_m"], dtype=np.float32)
+                    ws_max = np.asarray(hf.attrs["workspace_max_m"], dtype=np.float32)
         model, mean, std = load_frozen_dynamics(
-            args.checkpoint, width=args.width, action_mean=amean, action_std=astd, device=args.device
+            args.checkpoint,
+            width=args.width,
+            action_mean=amean,
+            action_std=astd,
+            workspace_min_m=ws_min,
+            workspace_max_m=ws_max,
+            device=args.device,
         )
         result = run_true_history_from_file(
             args.true_history,
@@ -1620,13 +1638,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed_ctrl = load_seed_controls_file(args.seed_episode)
         roster_end_frame = int(seed_ctrl["metadata"]["end_frame"])
         stop_frame = args.stop_frame if args.stop_frame is not None else roster_end_frame
+        ws_min = args.workspace_min if args.workspace_min is not None else seed_ctrl["workspace_min_m"]
+        ws_max = args.workspace_max if args.workspace_max is not None else seed_ctrl["workspace_max_m"]
         model, mean, std = load_frozen_dynamics(
             args.checkpoint,
             width=args.width,
             action_mean=amean,
             action_std=astd,
-            workspace_min_m=seed_ctrl["workspace_min_m"],
-            workspace_max_m=seed_ctrl["workspace_max_m"],
+            workspace_min_m=ws_min,
+            workspace_max_m=ws_max,
             device=args.device,
         )
         result = run_open_loop_rollout(

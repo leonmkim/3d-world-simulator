@@ -8,9 +8,9 @@ finest 128^3 on the same 32^3 bottleneck) paired with a single-stage
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import torch
@@ -683,17 +683,99 @@ def decode_object(
     return out
 
 
+def rebind_codec_workspace(
+    codec: ObjectCodec,
+    workspace_min_m: Sequence[float],
+    workspace_max_m: Sequence[float],
+) -> ObjectCodec:
+    """Rebind ``ObjectCodec`` encoder, decoder, and config buffers to a new workspace box.
+
+    Updates origin, extent, finest decoder spacing, sparse encoder voxel sizes, and
+    bottleneck voxel-grid buffers in place while preserving all learned weights and
+    parent position normalization statistics.
+    """
+    lo = np.asarray(workspace_min_m, dtype=np.float32).reshape(3)
+    hi = np.asarray(workspace_max_m, dtype=np.float32).reshape(3)
+    if not (np.isfinite(lo).all() and np.isfinite(hi).all()):
+        raise ValueError(f"Workspace bounds must be finite 3-vectors, got lo={lo}, hi={hi}.")
+    if not bool(np.all(hi > lo)):
+        raise ValueError(f"Workspace max_m must strictly exceed min_m on all axes: lo={lo}, hi={hi}.")
+
+    codec.cfg = replace(
+        codec.cfg,
+        x_range=(float(lo[0]), float(hi[0])),
+        y_range=(float(lo[1]), float(hi[1])),
+        z_range=(float(lo[2]), float(hi[2])),
+    )
+
+    vae = codec.vae
+    dev = vae.bounds_min_world.device
+    dt = vae.bounds_min_world.dtype
+    lo_t = torch.tensor(lo, device=dev, dtype=dt)
+    hi_t = torch.tensor(hi, device=dev, dtype=dt)
+    ext_t = hi_t - lo_t
+
+    with torch.no_grad():
+        vae.bounds_min_world.copy_(lo_t)
+        vae.bounds_max_world.copy_(hi_t)
+        finest = torch.tensor(vae.grid_shapes[-1], device=dev, dtype=dt)
+        vae.spacing_fine.copy_(ext_t / finest)
+
+        enc = vae.encoder
+        enc_lo = lo_t.to(device=enc.bounds_min.device, dtype=enc.bounds_min.dtype)
+        enc_hi = hi_t.to(device=enc.bounds_max.device, dtype=enc.bounds_max.dtype)
+        enc.bounds_min.copy_(enc_lo)
+        enc.bounds_max.copy_(enc_hi)
+        # enc.spatial_shape is [D, H, W] == [bz*factor, by*factor, bx*factor]
+        d_in, h_in, w_in = (int(v) for v in enc.spatial_shape)
+        in_shape_xyz = torch.tensor([w_in, h_in, d_in], device=enc.voxel_sizes.device, dtype=enc.voxel_sizes.dtype)
+        enc.voxel_sizes.copy_(
+            (enc_hi - enc_lo).to(device=enc.voxel_sizes.device, dtype=enc.voxel_sizes.dtype) / in_shape_xyz
+        )
+
+        vg = vae.voxel_grid
+        vg_dev = vg.bounds_min.device
+        vg_dt = vg.bounds_min.dtype
+        vg_lo = lo_t.to(device=vg_dev, dtype=vg_dt)
+        vg_hi = hi_t.to(device=vg_dev, dtype=vg_dt)
+        vg.bounds_min.copy_(vg_lo)
+        vg.bounds_max.copy_(vg_hi)
+        vg_dims = torch.tensor([vg.nx, vg.ny, vg.nz], device=vg_dev, dtype=vg_dt)
+        vg_spacing = (vg_hi - vg_lo) / vg_dims
+        vg.spacing.copy_(vg_spacing)
+        dx, dy, dz = (float(v) for v in vg_spacing.detach().cpu().tolist())
+        cx = torch.linspace(float(lo[0]) + dx / 2.0, float(hi[0]) - dx / 2.0, vg.nx, device=vg_dev, dtype=vg_dt)
+        cy = torch.linspace(float(lo[1]) + dy / 2.0, float(hi[1]) - dy / 2.0, vg.ny, device=vg_dev, dtype=vg_dt)
+        cz = torch.linspace(float(lo[2]) + dz / 2.0, float(hi[2]) - dz / 2.0, vg.nz, device=vg_dev, dtype=vg_dt)
+        centers = torch.stack(torch.meshgrid(cx, cy, cz, indexing="ij"), dim=-1)
+        vg.centers.copy_(centers)
+        vg.centers_flat.copy_(centers.reshape(-1, 3))
+
+    return codec
+
+
 def load_object_codec_checkpoint(
     path: str | Path,
     *,
     device: str | torch.device = "cuda",
+    workspace_min_m: Sequence[float] | None = None,
+    workspace_max_m: Sequence[float] | None = None,
 ) -> tuple[ObjectCodec, np.ndarray, np.ndarray, dict[str, Any]]:
-    """Load an object-codec checkpoint using restricted ``weights_only=True`` loading."""
+    """Load an object-codec checkpoint using restricted ``weights_only=True`` loading.
+
+    When both ``workspace_min_m`` and ``workspace_max_m`` are explicitly supplied,
+    rebinds the encoder and decoder workspace buffers after loading weights while
+    keeping the parent checkpoint's ``pos_mean`` and ``pos_std`` unchanged.
+    """
+    if (workspace_min_m is None) != (workspace_max_m is None):
+        raise ValueError("Both workspace_min_m and workspace_max_m must be provided together.")
     ck = torch.load(Path(path), map_location="cpu", weights_only=True)
     cfg = CodecConfig.from_dict(ck["codec_config"])
     codec = build_object_codec(cfg, device=device)
     codec.vae.load_state_dict(ck["model_state_dict"])
     codec.head.load_state_dict(ck["seed_head_state_dict"])
+    if workspace_min_m is not None and workspace_max_m is not None:
+        rebind_codec_workspace(codec, workspace_min_m, workspace_max_m)
     codec.eval()
     pos_mean = np.asarray(ck["pos_mean"], dtype=np.float32)
     pos_std = np.asarray(ck["pos_std"], dtype=np.float32)

@@ -35,6 +35,7 @@ from baseline.codec import (
     build_object_codec,
     encode_object,
     load_object_codec_checkpoint,
+    rebind_codec_workspace,
 )
 from baseline.episode import (
     ORDINARY_EXPORT_ROLES,
@@ -67,27 +68,76 @@ def export_episode_latents(
     true_history: bool = False,
     seed: int = 0,
     max_points: int | None = None,
+    rebind_workspace: bool = False,
+    workspace_min_m: Sequence[float] | None = None,
+    workspace_max_m: Sequence[float] | None = None,
+    parent_workspace_min_m: Sequence[float] | None = None,
+    parent_workspace_max_m: Sequence[float] | None = None,
     device: str | torch.device | None = None,
 ) -> dict[str, Any]:
-    """Encode all admitted frames of one ``wsim_episode_v1`` file into Section 4.7 HDF5 format."""
+    """Encode all admitted frames of one ``wsim_episode_v1`` file into Section 4.7 HDF5 format.
+
+    By default (``rebind_workspace=False``), refuses any episode whose workspace bounds
+    differ from ``codec.cfg``. When ``rebind_workspace=True`` is explicitly requested,
+    rebinds ``codec`` to the episode's (or explicitly supplied) workspace box while
+    preserving the parent's frozen ``pos_mean`` and ``pos_std``.
+    """
     if num_variants < 1:
         raise ValueError(f"num_variants (M) must be >= 1, got {num_variants}.")
+    if (workspace_min_m is None) != (workspace_max_m is None):
+        raise ValueError("Both workspace_min_m and workspace_max_m must be provided together.")
+    if not rebind_workspace and workspace_min_m is not None:
+        raise ValueError(
+            "Explicit workspace_min_m/workspace_max_m requires rebind_workspace=True in export_episode_latents."
+        )
     pm = np.asarray(pos_mean, dtype=np.float32).reshape(3)
     ps = np.asarray(pos_std, dtype=np.float32).reshape(3)
     if not (np.isfinite(pm).all() and np.isfinite(ps).all() and np.all(ps > 0.0)):
         raise ValueError("Frozen pos_mean/pos_std must be finite with strictly positive pos_std.")
 
     allowed = TRUE_HISTORY_ROLES if true_history else ORDINARY_EXPORT_ROLES
-    ws = WorkspaceBounds.from_ranges(codec.cfg.x_range, codec.cfg.y_range, codec.cfg.z_range)
+    parent_ws_min = (
+        np.asarray(parent_workspace_min_m, dtype=np.float32).reshape(3)
+        if parent_workspace_min_m is not None
+        else codec.cfg.bounds_min_np.copy()
+    )
+    parent_ws_max = (
+        np.asarray(parent_workspace_max_m, dtype=np.float32).reshape(3)
+        if parent_workspace_max_m is not None
+        else codec.cfg.bounds_max_np.copy()
+    )
+    if rebind_workspace:
+        reader_ws = (
+            WorkspaceBounds(
+                np.asarray(workspace_min_m, dtype=np.float32),
+                np.asarray(workspace_max_m, dtype=np.float32),
+            )
+            if workspace_min_m is not None and workspace_max_m is not None
+            else None
+        )
+    else:
+        reader_ws = WorkspaceBounds.from_ranges(codec.cfg.x_range, codec.cfg.y_range, codec.cfg.z_range)
     codec.eval()
 
     with EpisodeReader(
         episode_path,
         allowed_roles=allowed,
         true_history=true_history,
-        workspace=ws,
+        workspace=reader_ws,
         context="export_latents",
     ) as reader:
+        workspace_rebound = False
+        if rebind_workspace:
+            target_ws = reader.workspace
+            if not (
+                np.allclose(target_ws.min_m, codec.cfg.bounds_min_np, atol=1e-5)
+                and np.allclose(target_ws.max_m, codec.cfg.bounds_max_np, atol=1e-5)
+            ):
+                rebind_codec_workspace(codec, target_ws.min_m, target_ws.max_m)
+            workspace_rebound = not (
+                np.allclose(target_ws.min_m, parent_ws_min, atol=1e-5)
+                and np.allclose(target_ws.max_m, parent_ws_max, atol=1e-5)
+            )
         h = reader.header
         T = len(reader)
         nx, ny, nz = codec.cfg.grid
@@ -182,6 +232,9 @@ def export_episode_latents(
             g.attrs["decoder_levels"] = int(codec.cfg.decoder_levels)
             g.attrs["workspace_min_m"] = codec.cfg.bounds_min_np
             g.attrs["workspace_max_m"] = codec.cfg.bounds_max_np
+            g.attrs["workspace_rebound"] = bool(workspace_rebound)
+            g.attrs["parent_workspace_min_m"] = parent_ws_min
+            g.attrs["parent_workspace_max_m"] = parent_ws_max
             g.attrs["pos_mean"] = pm
             g.attrs["pos_std"] = ps
             g.attrs["total_points"] = int(n_total_arr.sum())
@@ -209,6 +262,9 @@ def export_episode_latents(
             "empty_frames": int(empty_arr.sum()),
             "pos_mean": pm.tolist(),
             "pos_std": ps.tolist(),
+            "workspace_rebound": bool(workspace_rebound),
+            "workspace_min_m": codec.cfg.bounds_min_np.tolist(),
+            "workspace_max_m": codec.cfg.bounds_max_np.tolist(),
         }
 
 
@@ -218,9 +274,29 @@ def default_latent_filename(uuid: str, role: str) -> str:
     return f"{safe}{suffix}"
 
 
+def _load_episodes_file(path: str | Path) -> list[str]:
+    p = Path(path)
+    lines = [ln.strip() for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if not lines:
+        raise ValueError(f"{p}: episode list file is empty.")
+    header = lines[0].split("\t")
+    if "path" in header:
+        col = header.index("path")
+        out: list[str] = []
+        for ln in lines[1:]:
+            parts = ln.split("\t")
+            if len(parts) <= col:
+                continue
+            item = Path(parts[col].strip())
+            out.append(str(item if item.is_absolute() else (p.parent / item)))
+        return out
+    return [str(Path(ln) if Path(ln).is_absolute() else (p.parent / ln)) for ln in lines]
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Export object-only latents in Section 4.7 HDF5 format.")
-    p.add_argument("--episodes", nargs="+", required=True, help="Input wsim_episode_v1 HDF5 files")
+    p.add_argument("--episodes", nargs="*", default=None, help="Input wsim_episode_v1 HDF5 files")
+    p.add_argument("--episodes-file", default=None, help="File listing input wsim_episode_v1 paths (one per line or TSV with 'path')")
     p.add_argument("--out-dir", required=True, help="Output directory (must be isolated for --true-history)")
     p.add_argument("--ckpt", default=None, help="Trained object codec checkpoint (loaded with weights_only=True)")
     p.add_argument(
@@ -231,6 +307,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--norm-params", default=None, help="Frozen training norm_params.npz (pos_mean, pos_std)")
     p.add_argument("--decoder-levels", type=int, choices=(2, 3), default=2)
     p.add_argument("--grid", type=int, nargs=3, default=list(DEFAULT_GRID))
+    p.add_argument(
+        "--rebind-workspace",
+        action="store_true",
+        help="Explicitly allow rebinding a loaded codec to another workspace box while keeping parent pos_mean/pos_std.",
+    )
+    p.add_argument("--workspace-min", type=float, nargs=3, default=None)
+    p.add_argument("--workspace-max", type=float, nargs=3, default=None)
     p.add_argument("--num-variants", type=int, default=1)
     p.add_argument("--max-points", type=int, default=None)
     p.add_argument(
@@ -242,25 +325,64 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)
 
+    episodes: list[str] = []
+    if args.episodes:
+        episodes.extend(args.episodes)
+    if args.episodes_file is not None:
+        episodes.extend(_load_episodes_file(args.episodes_file))
+    if not episodes:
+        raise ValueError("Specify --episodes and/or --episodes-file with at least one episode path.")
+
+    if (args.workspace_min is None) != (args.workspace_max is None):
+        raise ValueError("Both --workspace-min and --workspace-max must be provided together.")
+    if args.workspace_min is not None and not args.rebind_workspace:
+        raise ValueError("--workspace-min/--workspace-max requires explicit --rebind-workspace.")
+
     if args.ckpt is None and not args.frozen_init:
         raise ValueError("Specify --ckpt <path> or --frozen-init.")
     if args.ckpt is not None and args.frozen_init:
         raise ValueError("--ckpt and --frozen-init are mutually exclusive.")
 
+    allowed = TRUE_HISTORY_ROLES if args.true_history else ORDINARY_EXPORT_ROLES
+    target_ws: WorkspaceBounds | None = None
+    if args.workspace_min is not None and args.workspace_max is not None:
+        target_ws = WorkspaceBounds(
+            np.asarray(args.workspace_min, dtype=np.float32),
+            np.asarray(args.workspace_max, dtype=np.float32),
+        )
+
+    orig_ws_min: np.ndarray | None = None
+    orig_ws_max: np.ndarray | None = None
     if args.ckpt is not None:
-        codec, pos_mean, pos_std, _ = load_object_codec_checkpoint(args.ckpt, device=args.device)
+        codec, pos_mean, pos_std, _ = load_object_codec_checkpoint(
+            args.ckpt,
+            device=args.device,
+        )
+        orig_ws_min = codec.cfg.bounds_min_np.copy()
+        orig_ws_max = codec.cfg.bounds_max_np.copy()
         if args.norm_params is not None:
             pos_mean, pos_std = _load_norm_params(args.norm_params)
+        if args.rebind_workspace:
+            if target_ws is None:
+                # Validate role on first episode before reading workspace, then bind to that workspace.
+                with EpisodeReader(
+                    episodes[0],
+                    allowed_roles=allowed,
+                    true_history=args.true_history,
+                    context="export_latents:rebind_init",
+                ) as r0:
+                    target_ws = r0.workspace
+            rebind_codec_workspace(codec, target_ws.min_m, target_ws.max_m)
     else:
         if args.norm_params is None:
             raise ValueError("--frozen-init requires explicit frozen --norm-params (never fit stats during export).")
         pos_mean, pos_std = _load_norm_params(args.norm_params)
         # Validate first episode's role BEFORE reading workspace or arrays.
-        allowed = TRUE_HISTORY_ROLES if args.true_history else ORDINARY_EXPORT_ROLES
         with EpisodeReader(
-            args.episodes[0],
+            episodes[0],
             allowed_roles=allowed,
             true_history=args.true_history,
+            workspace=target_ws,
             context="export_latents:init",
         ) as r0:
             ws = r0.workspace
@@ -280,9 +402,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     summaries: list[dict[str, Any]] = []
-    for ep in args.episodes:
-        allowed = TRUE_HISTORY_ROLES if args.true_history else ORDINARY_EXPORT_ROLES
-        with EpisodeReader(ep, allowed_roles=allowed, true_history=args.true_history, context="export_latents") as r:
+    for ep in episodes:
+        with EpisodeReader(
+            ep,
+            allowed_roles=allowed,
+            true_history=args.true_history,
+            workspace=WorkspaceBounds.from_ranges(codec.cfg.x_range, codec.cfg.y_range, codec.cfg.z_range),
+            context="export_latents",
+        ) as r:
             fname = default_latent_filename(r.header.uuid, r.header.role)
         summary = export_episode_latents(
             ep,
@@ -294,6 +421,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             true_history=args.true_history,
             seed=args.seed,
             max_points=args.max_points,
+            rebind_workspace=args.rebind_workspace,
+            workspace_min_m=target_ws.min_m if (args.rebind_workspace and target_ws is not None) else None,
+            workspace_max_m=target_ws.max_m if (args.rebind_workspace and target_ws is not None) else None,
+            parent_workspace_min_m=orig_ws_min,
+            parent_workspace_max_m=orig_ws_max,
             device=args.device,
         )
         summaries.append(summary)

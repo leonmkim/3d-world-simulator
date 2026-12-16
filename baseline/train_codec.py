@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 import copy
 import hashlib
 import json
@@ -53,6 +54,7 @@ from baseline.codec import (
     ColorTransform,
     ObjectCodec,
     build_object_codec,
+    rebind_codec_workspace,
     rgb_u8_to_signed,
     sample_consistency_indices,
     sample_point_indices,
@@ -100,6 +102,12 @@ DEFAULT_FAST_LOADER = False
 DEFAULT_CACHE_MB = 4096.0
 DEFAULT_PREFETCH_STEPS = 2
 DEFAULT_DECODE_WORKERS = 4
+DEFAULT_MAX_OPEN_READERS = 64
+
+PHASE_PLAN_DEFAULT = "default"
+PHASE_PLAN_JOINT_ONLY = "joint_only"
+PHASE_PLAN_FROZEN_ENCODER = "frozen_encoder"
+VALID_PHASE_PLANS = frozenset({PHASE_PLAN_DEFAULT, PHASE_PLAN_JOINT_ONLY, PHASE_PLAN_FROZEN_ENCODER})
 
 CURVE_COLUMNS = (
     "attempt_id",
@@ -150,6 +158,7 @@ class PhaseState:
     seed_active: bool
     vae_frozen: bool
     particle_weight: float
+    encoder_frozen: bool = False
 
 
 def phase_schedule(
@@ -157,11 +166,39 @@ def phase_schedule(
     *,
     phase_a: int = DEFAULT_PHASE_A,
     phase_b: int = DEFAULT_PHASE_B,
+    phase_plan: str = PHASE_PLAN_DEFAULT,
 ) -> PhaseState:
-    """Resolve the three-stage training schedule and freeze flags for ``epoch``."""
+    """Resolve the training phase schedule and freeze flags for ``epoch``.
+
+    Supports:
+    - ``default``: three-stage schedule (voxel -> frozen-VAE head -> joint).
+    - ``joint_only``: joint phase from epoch 0 (all codec and head parameters trainable).
+    - ``frozen_encoder``: joint objective with encoder (and its running buffers) frozen,
+      training decoder and particle head only.
+    """
     ep = int(epoch)
     if ep < 0:
         raise ValueError(f"epoch must be >= 0, got {ep}")
+    if phase_plan not in VALID_PHASE_PLANS:
+        raise ValueError(f"Unsupported phase_plan={phase_plan!r}; expected one of {sorted(VALID_PHASE_PLANS)}.")
+    if phase_plan == PHASE_PLAN_JOINT_ONLY:
+        return PhaseState(
+            epoch=ep,
+            name="phase_c_joint",
+            seed_active=True,
+            vae_frozen=False,
+            particle_weight=0.3,
+            encoder_frozen=False,
+        )
+    if phase_plan == PHASE_PLAN_FROZEN_ENCODER:
+        return PhaseState(
+            epoch=ep,
+            name="phase_c_frozen_encoder",
+            seed_active=True,
+            vae_frozen=False,
+            particle_weight=0.3,
+            encoder_frozen=True,
+        )
     if ep < phase_a:
         return PhaseState(
             epoch=ep,
@@ -169,6 +206,7 @@ def phase_schedule(
             seed_active=False,
             vae_frozen=False,
             particle_weight=0.0,
+            encoder_frozen=False,
         )
     if ep < phase_a + phase_b:
         return PhaseState(
@@ -177,6 +215,7 @@ def phase_schedule(
             seed_active=True,
             vae_frozen=True,
             particle_weight=1.0,
+            encoder_frozen=True,
         )
     return PhaseState(
         epoch=ep,
@@ -184,17 +223,31 @@ def phase_schedule(
         seed_active=True,
         vae_frozen=False,
         particle_weight=0.3,
+        encoder_frozen=False,
     )
 
 
 def apply_phase_freeze(codec: ObjectCodec, phase: PhaseState, *, train: bool = True) -> None:
     """Apply exact ``requires_grad`` and ``train/eval`` flags for ``phase``."""
-    codec.vae.requires_grad_(not phase.vae_frozen)
-    codec.head.requires_grad_(phase.seed_active)
-    if phase.vae_frozen or not train:
+    if phase.vae_frozen:
+        codec.vae.requires_grad_(False)
         codec.vae.eval()
+    elif phase.encoder_frozen:
+        codec.vae.requires_grad_(True)
+        codec.vae.encoder.requires_grad_(False)
+        if train:
+            codec.vae.train()
+            # Keep encoder and all encoder running buffers strictly frozen.
+            codec.vae.encoder.eval()
+        else:
+            codec.vae.eval()
     else:
-        codec.vae.train()
+        codec.vae.requires_grad_(True)
+        if train:
+            codec.vae.train()
+        else:
+            codec.vae.eval()
+    codec.head.requires_grad_(phase.seed_active)
     if train and phase.seed_active:
         codec.head.train()
     else:
@@ -413,9 +466,180 @@ class FramePassSampler:
         self.order = self._make_order(self.pass_index)
 
 
-class ObjectEpisodeDataset:
-    """Training/validation collection of ``wsim_episode_v1`` episodes.
+def load_episode_paths_file(path: str | Path) -> list[Path]:
+    """Load episode paths from a newline-delimited list or a TSV file containing a ``path`` column."""
+    p = Path(path)
+    lines = [
+        ln.strip()
+        for ln in p.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    if not lines:
+        raise ValueError(f"{p}: episode list file is empty.")
+    header = lines[0].split("\t")
+    paths: list[Path] = []
+    if "path" in header:
+        col = header.index("path")
+        for ln in lines[1:]:
+            parts = ln.split("\t")
+            if len(parts) <= col:
+                continue
+            item = Path(parts[col].strip())
+            paths.append(item if item.is_absolute() else (p.parent / item))
+    else:
+        for ln in lines:
+            item = Path(ln)
+            paths.append(item if item.is_absolute() else (p.parent / item))
+    if not paths:
+        raise ValueError(f"{p}: episode list file resolved to zero paths.")
+    return paths
 
+
+class BoundedEpisodeReaderPool:
+    """Thread-safe lease-counted LRU pool capping open ``EpisodeReader`` HDF5 handles."""
+
+    def __init__(self, open_fn: Callable[[int], EpisodeReader], *, max_open: int = DEFAULT_MAX_OPEN_READERS) -> None:
+        if int(max_open) < 1:
+            raise ValueError(f"max_open_readers must be >= 1, got {max_open}.")
+        self._open_fn = open_fn
+        self.max_open = int(max_open)
+        self._lock = threading.Lock()
+        self._pool: OrderedDict[int, EpisodeReader] = OrderedDict()
+        self._leases: dict[int, int] = {}
+        self.opens = 0
+        self.hits = 0
+        self.evictions = 0
+        self.peak_open = 0
+
+    def _evict_idle_locked(self, target_size: int) -> list[EpisodeReader]:
+        to_close: list[EpisodeReader] = []
+        if len(self._pool) <= target_size:
+            return to_close
+        for k in list(self._pool.keys()):
+            if len(self._pool) <= target_size:
+                break
+            if self._leases.get(k, 0) == 0:
+                to_close.append(self._pool.pop(k))
+                self.evictions += 1
+        return to_close
+
+    def acquire(self, ei: int) -> EpisodeReader:
+        key = int(ei)
+        to_close: list[EpisodeReader] = []
+        with self._lock:
+            existing = self._pool.get(key)
+            if existing is not None:
+                self._pool.move_to_end(key)
+                self._leases[key] = self._leases.get(key, 0) + 1
+                self.hits += 1
+                return existing
+            # Evict down to max_open - 1 before opening so open count never exceeds max_open.
+            to_close = self._evict_idle_locked(self.max_open - 1)
+        for r in to_close:
+            r.close()
+
+        new_reader = self._open_fn(key)
+        extra_close: list[EpisodeReader] = []
+        with self._lock:
+            raced = self._pool.get(key)
+            if raced is not None:
+                self._pool.move_to_end(key)
+                self._leases[key] = self._leases.get(key, 0) + 1
+                self.hits += 1
+                extra_close.append(new_reader)
+                result = raced
+            else:
+                extra_close.extend(self._evict_idle_locked(self.max_open - 1))
+                self._pool[key] = new_reader
+                self._leases[key] = 1
+                self.opens += 1
+                if len(self._pool) > self.peak_open:
+                    self.peak_open = len(self._pool)
+                result = new_reader
+        for r in extra_close:
+            r.close()
+        return result
+
+    def release(self, ei: int) -> None:
+        key = int(ei)
+        to_close: list[EpisodeReader] = []
+        with self._lock:
+            cnt = self._leases.get(key, 0)
+            if cnt <= 1:
+                self._leases.pop(key, None)
+            else:
+                self._leases[key] = cnt - 1
+            if len(self._pool) > self.max_open:
+                to_close = self._evict_idle_locked(self.max_open)
+        for r in to_close:
+            r.close()
+
+    @contextmanager
+    def lease(self, ei: int) -> Iterator[EpisodeReader]:
+        reader = self.acquire(ei)
+        try:
+            yield reader
+        finally:
+            self.release(ei)
+
+    def get_unleased(self, ei: int) -> EpisodeReader:
+        reader = self.acquire(ei)
+        self.release(ei)
+        return reader
+
+    def peek(self, ei: int) -> EpisodeReader | None:
+        with self._lock:
+            return self._pool.get(int(ei))
+
+    def close_all(self) -> None:
+        with self._lock:
+            to_close = list(self._pool.values())
+            self._pool.clear()
+            self._leases.clear()
+        for r in to_close:
+            r.close()
+
+    @property
+    def open_count(self) -> int:
+        with self._lock:
+            return len(self._pool)
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "max_open": self.max_open,
+                "current_open": len(self._pool),
+                "peak_open": self.peak_open,
+                "opens": self.opens,
+                "hits": self.hits,
+                "evictions": self.evictions,
+            }
+
+
+class _LazyReaderView:
+    """Sequence-compatible view exposing lazy pooled ``EpisodeReader`` lookup by episode index."""
+
+    def __init__(self, dataset: "ObjectEpisodeDataset") -> None:
+        self._ds = dataset
+
+    def __len__(self) -> int:
+        return len(self._ds.paths)
+
+    def __getitem__(self, ei: int) -> EpisodeReader:
+        idx = int(ei)
+        if idx < 0:
+            idx += len(self._ds.paths)
+        if idx < 0 or idx >= len(self._ds.paths):
+            raise IndexError(idx)
+        return self._ds._reader_pool.get_unleased(idx)
+
+
+class ObjectEpisodeDataset:
+    """Training/validation collection of ``wsim_episode_v1`` episodes with lazy bounded reader pooling.
+
+    Validates every episode's role, workspace, and frame index during initialization, keeps
+    only compact per-episode metadata in memory, and opens HDF5 ``EpisodeReader`` handles
+    lazily in a thread-safe LRU pool capped at ``max_open_readers`` (default 64).
     Rejects ``development_reference`` and ``forecast_seed`` before any array read.
     When ``frame_subset`` or ``frame_subset_tsv`` is provided (Update 10), only
     the explicitly listed absolute frames are indexed or read.
@@ -429,6 +653,7 @@ class ObjectEpisodeDataset:
         allowed_roles: Sequence[str] = tuple(sorted(TRAINING_ROLES)),
         frame_subset: dict[str, Sequence[int]] | None = None,
         frame_subset_tsv: str | Path | None = None,
+        max_open_readers: int = DEFAULT_MAX_OPEN_READERS,
         context: str = "ObjectEpisodeDataset",
     ) -> None:
         if not episode_paths:
@@ -441,38 +666,46 @@ class ObjectEpisodeDataset:
             else ({k: [int(v) for v in vs] for k, vs in frame_subset.items()} if frame_subset is not None else None)
         )
         self.paths = [Path(p) for p in episode_paths]
-        self.readers: list[EpisodeReader] = []
+        self._allowed_roles = tuple(allowed_roles)
+        self._context = str(context)
+        self._recording_ids: list[str] = []
+        self._uuids: list[str] = []
+        self._frame_indices: list[np.ndarray] = []
         self.index: list[tuple[int, int]] = []
         self.last_norm_consumed_frames: list[tuple[str, int]] = []
+        self._reader_pool = BoundedEpisodeReaderPool(self._open_episode_reader, max_open=max_open_readers)
+        self.readers = _LazyReaderView(self)
         try:
             for ei, p in enumerate(self.paths):
-                r = EpisodeReader(
+                with EpisodeReader(
                     p,
-                    allowed_roles=allowed_roles,
+                    allowed_roles=self._allowed_roles,
                     true_history=False,
                     workspace=workspace,
-                    context=context,
-                )
-                if workspace is None:
-                    workspace = r.workspace
-                self.readers.append(r)
-                if resolved_subset is None:
-                    for slot in range(len(r)):
-                        self.index.append((ei, slot))
-                else:
-                    rec_key = (
-                        r.header.recording_id
-                        if r.header.recording_id in resolved_subset
-                        else (r.header.uuid if r.header.uuid in resolved_subset else None)
-                    )
-                    if rec_key is None:
-                        raise EpisodeAccessError(
-                            f"{context}: recording_id={r.header.recording_id!r} (uuid={r.header.uuid!r}) "
-                            f"is absent from the explicit frame subset TSV."
+                    context=self._context,
+                ) as r:
+                    if workspace is None:
+                        workspace = r.workspace
+                    self._recording_ids.append(r.header.recording_id)
+                    self._uuids.append(r.header.uuid)
+                    self._frame_indices.append(r.frame_indices.copy())
+                    if resolved_subset is None:
+                        for slot in range(len(r)):
+                            self.index.append((ei, slot))
+                    else:
+                        rec_key = (
+                            r.header.recording_id
+                            if r.header.recording_id in resolved_subset
+                            else (r.header.uuid if r.header.uuid in resolved_subset else None)
                         )
-                    for abs_frame in resolved_subset[rec_key]:
-                        slot = r.slot_for_frame(int(abs_frame))
-                        self.index.append((ei, slot))
+                        if rec_key is None:
+                            raise EpisodeAccessError(
+                                f"{context}: recording_id={r.header.recording_id!r} (uuid={r.header.uuid!r}) "
+                                f"is absent from the explicit frame subset TSV."
+                            )
+                        for abs_frame in resolved_subset[rec_key]:
+                            slot = r.slot_for_frame(int(abs_frame))
+                            self.index.append((ei, slot))
         except Exception:
             self.close()
             raise
@@ -482,17 +715,52 @@ class ObjectEpisodeDataset:
         assert workspace is not None
         self.workspace = workspace
 
+    def _open_episode_reader(self, ei: int) -> EpisodeReader:
+        return EpisodeReader(
+            self.paths[int(ei)],
+            allowed_roles=self._allowed_roles,
+            true_history=False,
+            workspace=self.workspace,
+            context=self._context,
+        )
+
+    def acquire_reader(self, ei: int):
+        """Lease a pooled ``EpisodeReader`` for episode ``ei`` (guaranteed open until exit)."""
+        return self._reader_pool.lease(int(ei))
+
+    def peek_reader(self, ei: int) -> EpisodeReader | None:
+        return self._reader_pool.peek(int(ei))
+
+    def recording_id_for_episode(self, ei: int) -> str:
+        return self._recording_ids[int(ei)]
+
+    def reader_pool_stats(self) -> dict[str, int]:
+        return self._reader_pool.stats()
+
+    def dataset_identity(self) -> dict[str, Any]:
+        """Return a deterministic ``weights_only=True``-safe fingerprint of admitted frames."""
+        frame_h = hashlib.sha256()
+        for ei, slot in self.index:
+            frame_h.update(f"{self._recording_ids[ei]}\t{int(self._frame_indices[ei][slot])}\n".encode("utf-8"))
+        rec_h = hashlib.sha256()
+        for rec_id in self._recording_ids:
+            rec_h.update(f"{rec_id}\n".encode("utf-8"))
+        return {
+            "num_frames": int(len(self.index)),
+            "num_episodes": int(len(self.paths)),
+            "frame_list_sha256": frame_h.hexdigest(),
+            "recording_ids_sha256": rec_h.hexdigest(),
+        }
+
     def allowed_frames(self) -> list[tuple[str, int]]:
         """Return every admitted ``(recording_id, absolute_frame)`` pair in index order."""
         return [
-            (self.readers[ei].header.recording_id, int(self.readers[ei].frame_indices[slot]))
+            (self._recording_ids[ei], int(self._frame_indices[ei][slot]))
             for ei, slot in self.index
         ]
 
     def close(self) -> None:
-        for r in self.readers:
-            r.close()
-        self.readers.clear()
+        self._reader_pool.close_all()
 
     def __enter__(self) -> "ObjectEpisodeDataset":
         return self
@@ -505,9 +773,9 @@ class ObjectEpisodeDataset:
 
     def get_frame(self, i: int) -> tuple[FramePointCloud, list[RenderView], EpisodeReader]:
         ei, slot = self.index[int(i)]
-        reader = self.readers[ei]
-        pts = reader.read_frame_points(slot)
-        views = reader.read_frame_render_views(slot)
+        with self.acquire_reader(ei) as reader:
+            pts = reader.read_frame_points(slot)
+            views = reader.read_frame_render_views(slot)
         return pts, views, reader
 
     def compute_norm_params(
@@ -528,9 +796,10 @@ class ObjectEpisodeDataset:
         consumed: list[tuple[str, int]] = []
         for idx in chosen:
             ei, slot = self.index[int(idx)]
-            reader = self.readers[ei]
-            frame_cloud = reader.read_frame_points(slot)
-            consumed.append((reader.header.recording_id, int(frame_cloud.frame_index)))
+            with self.acquire_reader(ei) as reader:
+                frame_cloud = reader.read_frame_points(slot)
+                rec_id = reader.header.recording_id
+            consumed.append((rec_id, int(frame_cloud.frame_index)))
             pts = frame_cloud.xyz_model_in_bounds
             if len(pts) == 0:
                 continue
@@ -557,6 +826,7 @@ def compute_norm_params_from_paths(
     n_sample: int = 200,
     max_pts_per_frame: int = 4000,
     seed: int = 0,
+    max_open_readers: int = DEFAULT_MAX_OPEN_READERS,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Convenience entry point enforcing ``TRAINING_ROLES`` and optional frame subset before normalization."""
     with ObjectEpisodeDataset(
@@ -565,6 +835,7 @@ def compute_norm_params_from_paths(
         allowed_roles=tuple(sorted(TRAINING_ROLES)),
         frame_subset=frame_subset,
         frame_subset_tsv=frame_subset_tsv,
+        max_open_readers=max_open_readers,
         context="compute_norm_params",
     ) as ds:
         mean, std = ds.compute_norm_params(n_sample=n_sample, max_pts_per_frame=max_pts_per_frame, seed=seed)
@@ -861,15 +1132,16 @@ class FastEpisodeLoader:
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    def get_frame_points(self, ds_idx: int) -> tuple[FramePointCloud, EpisodeReader]:
+    def get_frame_points(self, ds_idx: int) -> tuple[FramePointCloud, EpisodeReader | None]:
         ei, slot = self.dataset.index[int(ds_idx)]
-        reader = self.dataset.readers[ei]
         key = (self.cache_namespace, "pts", ei, slot)
         pts = self.cache.get(key)
         if pts is None:
-            pts = reader.read_frame_points(slot, include_aux=False, compact_in_bounds=True)
+            with self.dataset.acquire_reader(ei) as reader:
+                pts = reader.read_frame_points(slot, include_aux=False, compact_in_bounds=True)
             self.cache.put(key, pts, pts.compact_nbytes)
-        return pts, reader
+            return pts, reader
+        return pts, self.dataset.peek_reader(ei)
 
     def get_selected_render_views(
         self,
@@ -880,32 +1152,32 @@ class FastEpisodeLoader:
         view_draw_seed: int | None,
     ) -> tuple[list[RenderView], int, list[int], bool]:
         ei, slot = self.dataset.index[int(ds_idx)]
-        reader = self.dataset.readers[ei]
-        avail_cams = reader.available_camera_indices(slot)
-        total_avail = len(avail_cams)
-        if not need_views or total_avail == 0:
-            return [], total_avail, [], False
+        with self.dataset.acquire_reader(ei) as reader:
+            avail_cams = reader.available_camera_indices(slot)
+            total_avail = len(avail_cams)
+            if not need_views or total_avail == 0:
+                return [], total_avail, [], False
 
-        chosen_pos, adapted = _choose_view_positions(
-            total_avail,
-            render_views_per_step=render_views_per_step,
-            view_draw_seed=view_draw_seed,
-        )
-        chosen_cams = [avail_cams[i] for i in chosen_pos]
-        raws: list[RawRenderViewPayload] = []
-        for cam_idx in chosen_cams:
-            key = (self.cache_namespace, "view_raw", ei, slot, cam_idx)
-            raw = self.cache.get(key)
-            if raw is None:
-                raw = reader.read_raw_render_view(slot, cam_idx)
-                self.cache.put(key, raw, raw.nbytes)
-            raws.append(raw)
+            chosen_pos, adapted = _choose_view_positions(
+                total_avail,
+                render_views_per_step=render_views_per_step,
+                view_draw_seed=view_draw_seed,
+            )
+            chosen_cams = [avail_cams[i] for i in chosen_pos]
+            raws: list[RawRenderViewPayload] = []
+            for cam_idx in chosen_cams:
+                key = (self.cache_namespace, "view_raw", ei, slot, cam_idx)
+                raw = self.cache.get(key)
+                if raw is None:
+                    raw = reader.read_raw_render_view(slot, cam_idx)
+                    self.cache.put(key, raw, raw.nbytes)
+                raws.append(raw)
 
-        if self._decode_pool is not None and len(raws) > 1:
-            views = list(self._decode_pool.map(reader.decode_raw_render_view, raws))
-        else:
-            views = [reader.decode_raw_render_view(raw) for raw in raws]
-        return views, total_avail, chosen_pos, adapted
+            if self._decode_pool is not None and len(raws) > 1:
+                views = list(self._decode_pool.map(reader.decode_raw_render_view, raws))
+            else:
+                views = [reader.decode_raw_render_view(raw) for raw in raws]
+            return views, total_avail, chosen_pos, adapted
 
     def prepare_step(
         self,
@@ -919,7 +1191,8 @@ class FastEpisodeLoader:
         max_consistency_points: int = DEFAULT_MAX_CONSISTENCY_POINTS,
         render_views_per_step: int | None = None,
     ) -> PreparedStep:
-        pts, reader = self.get_frame_points(spec.ds_idx)
+        ei, _ = self.dataset.index[int(spec.ds_idx)]
+        pts, _ = self.get_frame_points(spec.ds_idx)
         prepared_pts = prepare_point_inputs(
             pts,
             pos_mean,
@@ -938,7 +1211,7 @@ class FastEpisodeLoader:
         )
         return PreparedStep(
             spec=spec,
-            recording_id=reader.header.recording_id,
+            recording_id=self.dataset.recording_id_for_episode(ei),
             frame_points=pts,
             prepared_points=prepared_pts,
             selected_views=selected_views,
@@ -1107,7 +1380,7 @@ def compute_step_loss(
         rgb2_signed_t = torch.from_numpy(prep.rgb2_signed[None]).to(device)
         xyz1_model_t = torch.from_numpy(prep.pts1[None]).to(device)
 
-        if phase.vae_frozen:
+        if phase.vae_frozen or phase.encoder_frozen:
             with torch.no_grad():
                 mean = codec.encode_normalized(xyz1_t, rgb1_signed_t, pos_mean=pm, pos_std=ps)
                 mean2 = codec.encode_normalized(xyz2_t, rgb2_signed_t, pos_mean=pm, pos_std=ps)
@@ -1338,6 +1611,7 @@ def compute_step_loss(
         "epoch": phase.epoch,
         "seed_active": phase.seed_active,
         "vae_frozen": phase.vae_frozen,
+        "encoder_frozen": phase.encoder_frozen,
         "particle_weight": phase.particle_weight,
         "geometry_only": geometry_only,
         "empty_support": empty_support,
@@ -1420,6 +1694,11 @@ class TrainConfig:
     cache_mb: float = DEFAULT_CACHE_MB
     prefetch_steps: int = DEFAULT_PREFETCH_STEPS
     decode_workers: int = DEFAULT_DECODE_WORKERS
+    max_open_readers: int = DEFAULT_MAX_OPEN_READERS
+    phase_plan: str = PHASE_PLAN_DEFAULT
+    encoder_lr: float | None = None
+    decoder_lr: float | None = None
+    head_lr: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1562,6 +1841,8 @@ def save_checkpoint(
     frame_sampler: FramePassSampler | None = None,
     step_rng_state_override: dict[str, Any] | None = None,
     frame_sampler_state_override: dict[str, int] | None = None,
+    dataset_identity: dict[str, Any] | None = None,
+    init_from: str | None = None,
     require_finite: bool = True,
 ) -> Path:
     """Atomically write a resumable, ``weights_only=True``-compatible checkpoint."""
@@ -1586,6 +1867,8 @@ def save_checkpoint(
         "best_val_loss": float(best_val_loss),
         "pos_mean": [float(v) for v in np.asarray(pos_mean, dtype=np.float32).reshape(3)],
         "pos_std": [float(v) for v in np.asarray(pos_std, dtype=np.float32).reshape(3)],
+        "dataset_identity": dict(dataset_identity) if dataset_identity is not None else None,
+        "init_from": str(init_from) if init_from is not None else None,
         "rng_state": capture_rng_state(
             step_rng,
             frame_sampler=frame_sampler,
@@ -1607,9 +1890,37 @@ def load_training_checkpoint(
     device: str | torch.device = "cuda",
     step_rng: np.random.Generator | None = None,
     frame_sampler: FramePassSampler | None = None,
+    expected_dataset_identity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Restore model, head, optimizer, scheduler, counters, and RNG/sampler state using ``weights_only=True``."""
+    """Restore model, head, optimizer, scheduler, counters, and RNG/sampler state using ``weights_only=True``.
+
+    Refuses to resume on a different dataset when ``expected_dataset_identity`` disagrees with
+    the checkpoint's saved ``dataset_identity`` or ``FramePassSampler`` item count.
+    """
     ck = torch.load(Path(path), map_location="cpu", weights_only=True)
+    ckpt_identity = ck.get("dataset_identity")
+    if expected_dataset_identity is not None and isinstance(ckpt_identity, dict):
+        if (
+            int(ckpt_identity.get("num_frames", -1)) != int(expected_dataset_identity["num_frames"])
+            or str(ckpt_identity.get("frame_list_sha256", "")) != str(expected_dataset_identity["frame_list_sha256"])
+        ):
+            raise ValueError(
+                f"Refusing --resume from {path}: checkpoint belongs to a different training dataset "
+                f"(ckpt num_frames={ckpt_identity.get('num_frames')}, "
+                f"frame_list_sha256={str(ckpt_identity.get('frame_list_sha256', ''))[:16]} vs "
+                f"current num_frames={expected_dataset_identity['num_frames']}, "
+                f"frame_list_sha256={str(expected_dataset_identity['frame_list_sha256'])[:16]}). "
+                "Use --init-from to start a new run from existing weights on another dataset."
+            )
+    if frame_sampler is not None:
+        fs_state = (ck.get("rng_state") or {}).get("frame_sampler")
+        if isinstance(fs_state, dict) and int(fs_state.get("num_items", -1)) != frame_sampler.num_items:
+            raise ValueError(
+                f"Refusing --resume from {path}: dataset frame count mismatch "
+                f"(ckpt num_items={fs_state.get('num_items')} vs current={frame_sampler.num_items}). "
+                "Use --init-from to start a new run from existing weights on another dataset."
+            )
+
     codec.vae.load_state_dict(ck["model_state_dict"])
     codec.head.load_state_dict(ck["seed_head_state_dict"])
     codec.to(device)
@@ -1628,6 +1939,82 @@ def load_training_checkpoint(
         "best_val_loss": float(ck["best_val_loss"]),
         "pos_mean": np.asarray(ck["pos_mean"], dtype=np.float32),
         "pos_std": np.asarray(ck["pos_std"], dtype=np.float32),
+        "dataset_identity": ckpt_identity,
+    }
+
+
+def load_init_weights_checkpoint(
+    path: str | Path,
+    codec: ObjectCodec,
+    *,
+    device: str | torch.device = "cuda",
+    rebind_workspace: bool = False,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Initialize codec weights and parent position statistics from a checkpoint using ``weights_only=True``.
+
+    Leaves optimizer, scheduler, sampler, and step counters untouched so adaptation starts fresh
+    at epoch 0, step 0. Refuses workspace mismatches unless ``rebind_workspace=True`` is explicitly
+    requested, in which case encoder and decoder workspace buffers are bound to ``codec.cfg``
+    after loading parent weights while parent ``pos_mean`` and ``pos_std`` are preserved.
+    """
+    ck = torch.load(Path(path), map_location="cpu", weights_only=True)
+    if "codec_config" not in ck or "model_state_dict" not in ck or "seed_head_state_dict" not in ck:
+        raise ValueError(f"{path}: invalid object-codec checkpoint (missing weights or codec_config).")
+    if "pos_mean" not in ck or "pos_std" not in ck:
+        raise ValueError(f"{path}: parent checkpoint is missing pos_mean/pos_std statistics.")
+
+    parent_cfg = CodecConfig.from_dict(ck["codec_config"])
+    arch_fields = (
+        "grid",
+        "decoder_levels",
+        "in_channels",
+        "encoder_channels",
+        "latent_channels",
+        "latent_split",
+        "grid_feat_dim",
+        "conv_decoder_mid",
+        "head_feat_dim",
+        "head_children",
+        "head_hidden",
+        "head_shape",
+    )
+    for field in arch_fields:
+        if getattr(parent_cfg, field) != getattr(codec.cfg, field):
+            raise ValueError(
+                f"--init-from architecture mismatch on {field!r}: "
+                f"parent={getattr(parent_cfg, field)!r} vs target={getattr(codec.cfg, field)!r}."
+            )
+
+    target_lo = codec.cfg.bounds_min_np.copy()
+    target_hi = codec.cfg.bounds_max_np.copy()
+    same_workspace = bool(
+        np.allclose(parent_cfg.bounds_min_np, target_lo, atol=1e-5)
+        and np.allclose(parent_cfg.bounds_max_np, target_hi, atol=1e-5)
+    )
+    if not same_workspace and not rebind_workspace:
+        raise ValueError(
+            f"Refusing --init-from {path}: parent workspace ({parent_cfg.bounds_min_np.tolist()}, "
+            f"{parent_cfg.bounds_max_np.tolist()}) disagrees with target workspace ({target_lo.tolist()}, "
+            f"{target_hi.tolist()}). Pass --rebind-workspace explicitly to bind the loaded codec to the new box."
+        )
+
+    codec.vae.load_state_dict(ck["model_state_dict"])
+    codec.head.load_state_dict(ck["seed_head_state_dict"])
+    if not same_workspace:
+        rebind_codec_workspace(codec, target_lo, target_hi)
+    codec.to(device)
+
+    pos_mean = np.asarray(ck["pos_mean"], dtype=np.float32).reshape(3)
+    pos_std = np.asarray(ck["pos_std"], dtype=np.float32).reshape(3)
+    if not (np.isfinite(pos_mean).all() and np.isfinite(pos_std).all() and bool(np.all(pos_std > 0.0))):
+        raise ValueError(f"{path}: invalid parent pos_mean/pos_std: mean={pos_mean}, std={pos_std}.")
+    return pos_mean, pos_std, {
+        "parent_checkpoint": str(path),
+        "parent_epoch": int(ck.get("epoch", -1)),
+        "parent_global_step": int(ck.get("global_step", -1)),
+        "parent_workspace_min_m": parent_cfg.bounds_min_np.tolist(),
+        "parent_workspace_max_m": parent_cfg.bounds_max_np.tolist(),
+        "workspace_rebound": not same_workspace,
     }
 
 
@@ -1660,6 +2047,8 @@ def save_epoch_checkpoints(
     train_cfg: TrainConfig,
     step_rng: np.random.Generator | None = None,
     frame_sampler: FramePassSampler | None = None,
+    dataset_identity: dict[str, Any] | None = None,
+    init_from: str | None = None,
 ) -> tuple[float, bool]:
     """Resolve ``val_loss < best_val_loss`` FIRST, then write all epoch checkpoints with the updated best (M4)."""
     cdir = Path(ckpt_dir)
@@ -1678,6 +2067,8 @@ def save_epoch_checkpoints(
         completed_epoch=True,
         step_rng=step_rng,
         frame_sampler=frame_sampler,
+        dataset_identity=dataset_identity,
+        init_from=init_from,
     )
     save_checkpoint(cdir / "last_valid.pth", codec, optimizer, scheduler, **common)
     save_checkpoint(cdir / "latest.pth", codec, optimizer, scheduler, **common)
@@ -1692,13 +2083,64 @@ def make_optimizer_and_scheduler(
     codec: ObjectCodec,
     cfg: TrainConfig,
 ) -> tuple[torch.optim.AdamW, torch.optim.lr_scheduler.LambdaLR]:
-    params = list(codec.vae.parameters()) + list(codec.head.parameters())
-    optimizer = torch.optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
+    all_params = list(codec.vae.parameters()) + list(codec.head.parameters())
+    if cfg.encoder_lr is None and cfg.decoder_lr is None and cfg.head_lr is None:
+        optimizer = torch.optim.AdamW(all_params, lr=cfg.lr, weight_decay=cfg.weight_decay)
+    else:
+        enc_params = list(codec.vae.encoder.parameters())
+        dec_params = list(codec.vae.conv_decoder.parameters()) + list(codec.vae.decoder.parameters())
+        head_params = list(codec.head.parameters())
+        seen_ids = {id(p) for p in enc_params} | {id(p) for p in dec_params} | {id(p) for p in head_params}
+        if len(enc_params) + len(dec_params) + len(head_params) != len(all_params) or len(seen_ids) != len(all_params):
+            raise RuntimeError("Parameter partition across encoder, decoder, and head did not cover ObjectCodec cleanly.")
+        groups = [
+            {
+                "name": "encoder",
+                "params": enc_params,
+                "lr": float(cfg.lr if cfg.encoder_lr is None else cfg.encoder_lr),
+            },
+            {
+                "name": "decoder",
+                "params": dec_params,
+                "lr": float(cfg.lr if cfg.decoder_lr is None else cfg.decoder_lr),
+            },
+            {
+                "name": "head",
+                "params": head_params,
+                "lr": float(cfg.lr if cfg.head_lr is None else cfg.head_lr),
+            },
+        ]
+        optimizer = torch.optim.AdamW(groups, lr=cfg.lr, weight_decay=cfg.weight_decay)
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer,
         lambda ep: lr_multiplier(ep, lr=cfg.lr, min_lr=cfg.min_lr, warmup=cfg.warmup, n_epochs=cfg.n_epochs),
     )
     return optimizer, scheduler
+
+
+def _group_lrs(optimizer: torch.optim.Optimizer) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for idx, g in enumerate(optimizer.param_groups):
+        name = str(g.get("name", f"group_{idx}"))
+        out[name] = float(g["lr"])
+    return out
+
+
+def _primary_lr(optimizer: torch.optim.Optimizer, phase: PhaseState) -> float:
+    if len(optimizer.param_groups) == 1:
+        return float(optimizer.param_groups[0]["lr"])
+    if phase.vae_frozen:
+        for g in optimizer.param_groups:
+            if g.get("name") == "head":
+                return float(g["lr"])
+    if phase.encoder_frozen:
+        for g in optimizer.param_groups:
+            if g.get("name") == "decoder":
+                return float(g["lr"])
+    for g in optimizer.param_groups:
+        if g.get("name") == "decoder":
+            return float(g["lr"])
+    return float(optimizer.param_groups[0]["lr"])
 
 
 def run_frozen_gradient_check(
@@ -1814,12 +2256,23 @@ def train_loop(
     device: str | torch.device = "cuda",
     norm_params_path: str | Path | None = None,
     resume_path: str | Path | None = None,
+    init_from_path: str | Path | None = None,
+    rebind_workspace: bool = False,
     vgg_weights_path: str | Path | None = None,
     train_frames_tsv: str | Path | None = None,
     attempt_id: str | None = None,
     on_update_hook: Callable[[dict[str, Any]], None] | None = None,
 ) -> Path:
     """Complete monitored, resumable training loop (invoked only after training authorization)."""
+    if train_cfg.phase_plan not in VALID_PHASE_PLANS:
+        raise ValueError(
+            f"Unsupported phase_plan={train_cfg.phase_plan!r}; expected one of {sorted(VALID_PHASE_PLANS)}."
+        )
+    if init_from_path is not None and resume_path is not None and str(resume_path) != "auto":
+        raise ValueError("--init-from and explicit --resume are mutually exclusive.")
+    if rebind_workspace and init_from_path is None:
+        raise ValueError("--rebind-workspace is only valid together with --init-from.")
+
     random.seed(train_cfg.seed)
     np.random.seed(train_cfg.seed)
     torch.manual_seed(train_cfg.seed)
@@ -1832,48 +2285,45 @@ def train_loop(
     curve_path = out / "curve.tsv"
     ws = WorkspaceBounds.from_ranges(codec_cfg.x_range, codec_cfg.y_range, codec_cfg.z_range)
 
+    actual_resume_file: Path | None = None
+    if resume_path is not None:
+        if str(resume_path) == "auto":
+            cand = ckpt_dir / "last_valid.pth"
+            if not cand.is_file():
+                cand = ckpt_dir / "latest.pth"
+            if cand.is_file():
+                actual_resume_file = cand
+        else:
+            r_path = Path(resume_path)
+            if not r_path.is_file():
+                raise FileNotFoundError(f"Resume checkpoint not found: {r_path}")
+            actual_resume_file = r_path
+
     val_same_as_train = (not val_paths) or ([Path(p) for p in val_paths] == [Path(p) for p in train_paths])
     with ObjectEpisodeDataset(
         train_paths,
         workspace=ws,
         frame_subset_tsv=train_frames_tsv,
+        max_open_readers=train_cfg.max_open_readers,
         context="train_codec:train",
-    ) as train_ds, ObjectEpisodeDataset(
-        val_paths or train_paths,
-        workspace=ws,
-        frame_subset_tsv=train_frames_tsv if val_same_as_train else None,
-        context="train_codec:val",
+    ) as train_ds, (
+        nullcontext(train_ds)
+        if val_same_as_train
+        else ObjectEpisodeDataset(
+            val_paths,
+            workspace=ws,
+            frame_subset_tsv=None,
+            max_open_readers=train_cfg.max_open_readers,
+            context="train_codec:val",
+        )
     ) as val_ds:
         write_frames_tsv(out / "training_frames.tsv", train_ds.allowed_frames())
-        norm_file = Path(norm_params_path) if norm_params_path else out / "norm_params.npz"
-        if norm_file.is_file():
-            d = np.load(norm_file)
-            pos_mean, pos_std = d["pos_mean"].astype(np.float32), d["pos_std"].astype(np.float32)
-        else:
-            pos_mean, pos_std = train_ds.compute_norm_params(seed=0)
-            np.savez(norm_file, pos_mean=pos_mean, pos_std=pos_std)
-            write_frames_tsv(out / "norm_frames.tsv", train_ds.last_norm_consumed_frames)
+        ds_identity = train_ds.dataset_identity()
 
         codec = build_object_codec(codec_cfg, device=device)
         optimizer, scheduler = make_optimizer_and_scheduler(codec, train_cfg)
         lpips_fn, lpips_info = load_local_vgg_lpips(device, vgg_weights_path=vgg_weights_path)
         lpips_label = str(lpips_info["label"])
-        (out / "run_config.json").write_text(
-            json.dumps(
-                {
-                    "codec_config": codec_cfg.to_dict(),
-                    "train_config": train_cfg.to_dict(),
-                    "lpips_info": lpips_info,
-                    "train_episodes": [str(p) for p in train_paths],
-                    "val_episodes": [str(p) for p in (val_paths or train_paths)],
-                    "train_frames_tsv": str(train_frames_tsv) if train_frames_tsv is not None else None,
-                    "admitted_train_frame_count": len(train_ds),
-                },
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
 
         step_rng = np.random.default_rng(train_cfg.seed)
         frame_sampler = FramePassSampler(len(train_ds), seed=train_cfg.seed)
@@ -1882,33 +2332,74 @@ def train_loop(
         global_step = 0
         best_val = float("inf")
         resumed_from: str | None = None
+        init_meta: dict[str, Any] | None = None
+        norm_file = Path(norm_params_path) if norm_params_path else out / "norm_params.npz"
 
-        if resume_path is not None:
-            r_path = Path(resume_path)
-            if str(resume_path) == "auto":
-                r_path = ckpt_dir / "last_valid.pth"
-                if not r_path.is_file():
-                    r_path = ckpt_dir / "latest.pth"
-            if r_path.is_file():
-                restored = load_training_checkpoint(
-                    r_path,
-                    codec,
-                    optimizer,
-                    scheduler,
-                    device=device,
-                    step_rng=step_rng,
-                    frame_sampler=frame_sampler,
+        if actual_resume_file is not None:
+            restored = load_training_checkpoint(
+                actual_resume_file,
+                codec,
+                optimizer,
+                scheduler,
+                device=device,
+                step_rng=step_rng,
+                frame_sampler=frame_sampler,
+                expected_dataset_identity=ds_identity,
+            )
+            resumed_from = str(actual_resume_file)
+            pos_mean, pos_std = restored["pos_mean"], restored["pos_std"]
+            if not norm_file.is_file():
+                np.savez(norm_file, pos_mean=pos_mean, pos_std=pos_std)
+            global_step = restored["global_step"]
+            best_val = restored["best_val_loss"]
+            if restored["completed_epoch"]:
+                start_epoch = restored["epoch"] + 1
+                start_epoch_step = 0
+            else:
+                start_epoch = restored["epoch"]
+                start_epoch_step = restored["epoch_step"] + 1
+        elif init_from_path is not None:
+            if norm_params_path is not None:
+                raise ValueError(
+                    "--init-from preserves parent position statistics; do not pass --norm-params alongside --init-from."
                 )
-                resumed_from = str(r_path)
-                pos_mean, pos_std = restored["pos_mean"], restored["pos_std"]
-                global_step = restored["global_step"]
-                best_val = restored["best_val_loss"]
-                if restored["completed_epoch"]:
-                    start_epoch = restored["epoch"] + 1
-                    start_epoch_step = 0
-                else:
-                    start_epoch = restored["epoch"]
-                    start_epoch_step = restored["epoch_step"] + 1
+            pos_mean, pos_std, init_meta = load_init_weights_checkpoint(
+                init_from_path,
+                codec,
+                device=device,
+                rebind_workspace=rebind_workspace,
+            )
+            tmp_norm = norm_file.with_name(f".{norm_file.name}.tmp.{os.getpid()}.npz")
+            np.savez(tmp_norm, pos_mean=pos_mean, pos_std=pos_std)
+            os.replace(tmp_norm, norm_file)
+        else:
+            if norm_file.is_file():
+                d = np.load(norm_file)
+                pos_mean, pos_std = d["pos_mean"].astype(np.float32), d["pos_std"].astype(np.float32)
+            else:
+                pos_mean, pos_std = train_ds.compute_norm_params(seed=0)
+                np.savez(norm_file, pos_mean=pos_mean, pos_std=pos_std)
+                write_frames_tsv(out / "norm_frames.tsv", train_ds.last_norm_consumed_frames)
+
+        (out / "run_config.json").write_text(
+            json.dumps(
+                {
+                    "codec_config": codec.cfg.to_dict(),
+                    "train_config": train_cfg.to_dict(),
+                    "lpips_info": lpips_info,
+                    "train_episodes": [str(p) for p in train_paths],
+                    "val_episodes": [str(p) for p in (val_paths or train_paths)],
+                    "train_frames_tsv": str(train_frames_tsv) if train_frames_tsv is not None else None,
+                    "admitted_train_frame_count": len(train_ds),
+                    "dataset_identity": ds_identity,
+                    "init_from": init_meta,
+                    "resumed_from": resumed_from,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
         resolved_attempt_id = allocate_attempt_id(out, explicit_attempt_id=attempt_id)
         with open(out / "attempts.jsonl", "a", encoding="utf-8") as af:
@@ -1917,6 +2408,7 @@ def train_loop(
                     {
                         "attempt_id": resolved_attempt_id,
                         "resumed_from": resumed_from,
+                        "init_from": str(init_from_path) if init_from_path is not None else None,
                         "start_epoch": start_epoch,
                         "start_epoch_step": start_epoch_step,
                         "start_global_step": global_step,
@@ -1952,7 +2444,12 @@ def train_loop(
 
         try:
             for epoch in range(start_epoch, train_cfg.n_epochs):
-                phase = phase_schedule(epoch, phase_a=train_cfg.phase_a, phase_b=train_cfg.phase_b)
+                phase = phase_schedule(
+                    epoch,
+                    phase_a=train_cfg.phase_a,
+                    phase_b=train_cfg.phase_b,
+                    phase_plan=train_cfg.phase_plan,
+                )
                 apply_phase_freeze(codec, phase, train=True)
                 ep_start_step = start_epoch_step if epoch == start_epoch else 0
                 start_epoch_step = 0
@@ -2119,7 +2616,8 @@ def train_loop(
                             "frame_index": int(pts.frame_index),
                             "pass_index": int(pass_index),
                             "pass_pos": int(pass_pos),
-                            "lr": float(optimizer.param_groups[0]["lr"]),
+                            "lr": _primary_lr(optimizer, phase),
+                            "group_lrs": _group_lrs(optimizer),
                             "grad_norm": float(grad_norm),
                             "loss_finite": loss_finite,
                             "grad_finite": grad_finite,
@@ -2160,6 +2658,8 @@ def train_loop(
                                     frame_sampler=frame_sampler,
                                     step_rng_state_override=post_rng_override,
                                     frame_sampler_state_override=post_sampler_override,
+                                    dataset_identity=ds_identity,
+                                    init_from=str(init_from_path) if init_from_path is not None else None,
                                 )
                                 save_checkpoint(
                                     ckpt_dir / "latest.pth",
@@ -2178,6 +2678,8 @@ def train_loop(
                                     frame_sampler=frame_sampler,
                                     step_rng_state_override=post_rng_override,
                                     frame_sampler_state_override=post_sampler_override,
+                                    dataset_identity=ds_identity,
+                                    init_from=str(init_from_path) if init_from_path is not None else None,
                                 )
                 finally:
                     if step_iter is not None:
@@ -2193,6 +2695,7 @@ def train_loop(
                         seed_active=True,
                         vae_frozen=True,
                         particle_weight=phase.particle_weight if phase.seed_active else 1.0,
+                        encoder_frozen=True,
                     )
                     apply_phase_freeze(codec, val_phase, train=False)
                     val_losses: list[float] = []
@@ -2262,11 +2765,13 @@ def train_loop(
                     "phase": phase.name,
                     "train": mean_train,
                     "val": val_loss,
-                    "lr": float(optimizer.param_groups[0]["lr"]),
+                    "lr": _primary_lr(optimizer, phase),
+                    "group_lrs": _group_lrs(optimizer),
                     "mean_update_time_s": mean_dt,
                     "median_update_time_s": med_dt,
                     "epoch_time_s": float(ep_time),
                     "lpips_label": lpips_label,
+                    "reader_pool": train_ds.reader_pool_stats(),
                 }
                 if train_loader is not None:
                     summary["fast_loader_cache"] = train_loader.cache.stats()
@@ -2294,6 +2799,8 @@ def train_loop(
                     train_cfg=train_cfg,
                     step_rng=step_rng,
                     frame_sampler=frame_sampler,
+                    dataset_identity=ds_identity,
+                    init_from=str(init_from_path) if init_from_path is not None else None,
                 )
         finally:
             if val_loader is not None and val_loader is not train_loader:
@@ -2306,13 +2813,23 @@ def train_loop(
 
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Object-only autoencoder trainer and frozen gradient checker.")
-    p.add_argument("--train-episodes", nargs="+", required=True, help="wsim_episode_v1 HDF5 training files")
+    p.add_argument("--train-episodes", nargs="*", default=None, help="wsim_episode_v1 HDF5 training files")
+    p.add_argument(
+        "--train-episodes-file",
+        default=None,
+        help="Newline-delimited file or TSV with 'path' column listing training wsim_episode_v1 HDF5 files.",
+    )
     p.add_argument(
         "--train-frames-tsv",
         default=None,
         help="Optional TSV (recording_id, frame) restricting training and position statistics strictly to listed absolute frames (Update 10).",
     )
     p.add_argument("--val-episodes", nargs="*", default=None, help="Optional validation wsim_episode_v1 HDF5 files")
+    p.add_argument(
+        "--val-episodes-file",
+        default=None,
+        help="Optional newline-delimited file or TSV with 'path' column listing validation wsim_episode_v1 HDF5 files.",
+    )
     p.add_argument("--out-dir", required=True)
     p.add_argument("--decoder-levels", type=int, choices=(2, 3), default=2)
     p.add_argument("--grid", type=int, nargs=3, default=list(DEFAULT_GRID))
@@ -2326,8 +2843,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--checkpoint-every-updates", type=int, default=100)
     p.add_argument("--phase-a", type=int, default=DEFAULT_PHASE_A)
     p.add_argument("--phase-b", type=int, default=DEFAULT_PHASE_B)
+    p.add_argument(
+        "--phase-plan",
+        choices=sorted(VALID_PHASE_PLANS),
+        default=PHASE_PLAN_DEFAULT,
+        help="Phase schedule: 'default' (3-phase), 'joint_only' (joint objective from epoch 0), or 'frozen_encoder' (encoder+buffers frozen, decoder+head trained).",
+    )
     p.add_argument("--lr", type=float, default=DEFAULT_LR)
     p.add_argument("--min-lr", type=float, default=DEFAULT_MIN_LR)
+    p.add_argument("--encoder-lr", type=float, default=None, help="Optional learning rate override for encoder parameters.")
+    p.add_argument("--decoder-lr", type=float, default=None, help="Optional learning rate override for decoder parameters.")
+    p.add_argument("--head-lr", type=float, default=None, help="Optional learning rate override for Gaussian head parameters.")
     p.add_argument("--weight-decay", type=float, default=DEFAULT_WEIGHT_DECAY)
     p.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
     p.add_argument("--render-views-per-step", type=int, default=None)
@@ -2337,6 +2863,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--color-aug", action="store_true")
     p.add_argument("--norm-params", default=None)
     p.add_argument("--resume", default=None)
+    p.add_argument(
+        "--init-from",
+        default=None,
+        help="Initialize weights and position statistics from a parent checkpoint (weights_only=True) with fresh optimizer, schedule, and sampler at step 0.",
+    )
+    p.add_argument(
+        "--rebind-workspace",
+        action="store_true",
+        help="Explicitly bind --init-from weights to the target episodes' workspace box while keeping parent position statistics.",
+    )
+    p.add_argument(
+        "--max-open-readers",
+        type=int,
+        default=DEFAULT_MAX_OPEN_READERS,
+        help="Maximum concurrently open EpisodeReader HDF5 handles in the lazy LRU pool (default 64).",
+    )
     p.add_argument("--attempt-id", default=None, help="Optional attempt label recorded in curve.tsv/updates.jsonl (auto-incremented if omitted).")
     p.add_argument("--vgg-weights", default=None)
     p.add_argument("--device", default="cuda")
@@ -2375,11 +2917,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = p.parse_args(argv)
 
+    train_episodes: list[str | Path] = []
+    if args.train_episodes:
+        train_episodes.extend(args.train_episodes)
+    if args.train_episodes_file is not None:
+        train_episodes.extend(load_episode_paths_file(args.train_episodes_file))
+    if not train_episodes:
+        raise ValueError("Specify --train-episodes and/or --train-episodes-file with at least one episode path.")
+
+    val_episodes: list[str | Path] = []
+    if args.val_episodes:
+        val_episodes.extend(args.val_episodes)
+    if args.val_episodes_file is not None:
+        val_episodes.extend(load_episode_paths_file(args.val_episodes_file))
+
+    if (args.workspace_min is None) != (args.workspace_max is None):
+        raise ValueError("Both --workspace-min and --workspace-max must be provided together.")
+
     ws = None
     if args.workspace_min is not None and args.workspace_max is not None:
         ws = WorkspaceBounds(np.asarray(args.workspace_min, np.float32), np.asarray(args.workspace_max, np.float32))
     else:
-        with EpisodeReader(args.train_episodes[0], allowed_roles=TRAINING_ROLES, context="train_codec:init") as r0:
+        with EpisodeReader(train_episodes[0], allowed_roles=TRAINING_ROLES, context="train_codec:init") as r0:
             ws = r0.workspace
 
     codec_cfg = CodecConfig.from_workspace(
@@ -2397,8 +2956,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         checkpoint_every_updates=args.checkpoint_every_updates,
         phase_a=args.phase_a,
         phase_b=args.phase_b,
+        phase_plan=args.phase_plan,
         lr=args.lr,
         min_lr=args.min_lr,
+        encoder_lr=args.encoder_lr,
+        decoder_lr=args.decoder_lr,
+        head_lr=args.head_lr,
         weight_decay=args.weight_decay,
         warmup=args.warmup,
         render_views_per_step=args.render_views_per_step,
@@ -2411,15 +2974,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         cache_mb=args.cache_mb,
         prefetch_steps=args.prefetch_steps,
         decode_workers=args.decode_workers,
+        max_open_readers=args.max_open_readers,
     )
 
     if args.check_only:
         out = Path(args.out_dir)
         out.mkdir(parents=True, exist_ok=True)
         with ObjectEpisodeDataset(
-            args.train_episodes,
+            train_episodes,
             workspace=ws,
             frame_subset_tsv=args.train_frames_tsv,
+            max_open_readers=args.max_open_readers,
             context="train_codec:check_only",
         ) as ds:
             write_frames_tsv(out / "training_frames.tsv", ds.allowed_frames())
@@ -2450,14 +3015,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     train_loop(
-        args.train_episodes,
-        args.val_episodes or args.train_episodes,
+        train_episodes,
+        val_episodes or train_episodes,
         args.out_dir,
         codec_cfg=codec_cfg,
         train_cfg=train_cfg,
         device=args.device,
         norm_params_path=args.norm_params,
         resume_path=args.resume,
+        init_from_path=args.init_from,
+        rebind_workspace=args.rebind_workspace,
         vgg_weights_path=args.vgg_weights,
         train_frames_tsv=args.train_frames_tsv,
         attempt_id=args.attempt_id,

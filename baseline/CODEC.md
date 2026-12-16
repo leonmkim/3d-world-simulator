@@ -307,3 +307,25 @@ Projected wall-clock times (local NVMe baseline vs cached `--fast-loader`):
 - **S1 (6 recordings, 6,000 updates; `7.53 GiB` full cache):** `1.94 h` -> `0.67 h` (`2.91x`)
 - **S3 (20 recordings, 12,000 updates; `~25.1 GiB` full cache):** `3.87 h` -> `1.34 h` (`2.88x`)
 - **S17 (50,000 updates, 10/10/80 ep split; `~25.1 GiB` full cache):** `17.26 h` -> `6.42 h` (`2.69x`)
+
+## 7. Large-Scale Pretraining, Per-Interaction Adaptation (`--init-from`), and Workspace Rebinding
+
+To support 1,500-recording pretraining and per-interaction fine-tuning without changing any default behavior:
+
+1. **Lazy bounded reader pool (`--max-open-readers`, default `64`):**
+   - `ObjectEpisodeDataset` validates every episode's role, workspace, and frame index during initialization, keeps only compact per-episode metadata (`recording_id`, `uuid`, `frame_indices`), and immediately closes each HDF5 file (`0` open handles after `__init__`).
+   - Reads in `get_frame`, `compute_norm_params`, and `FastEpisodeLoader` lease `EpisodeReader` handles from a thread-safe LRU pool (`BoundedEpisodeReaderPool`) capped at `--max-open-readers` (`64` by default), keeping resident memory and open file descriptors bounded independent of corpus size (`1,500+` recordings) while producing bit-identical draws and position statistics.
+   - `--train-episodes-file`, `--val-episodes-file` (in `train_codec.py`), and `--episodes-file` (in `export_latents.py`) accept newline-delimited lists or TSVs with a `path` column so thousands of paths need not be passed on one shell command line.
+2. **Adaptation initialization (`--init-from`), phase plans, and per-component learning rates:**
+   - `--init-from <parent.pth>` loads parent `model_state_dict`, `seed_head_state_dict`, and parent `pos_mean`/`pos_std` using restricted `weights_only=True` loading, writes the parent statistics to `out_dir/norm_params.npz` (never recomputed from the single adaptation clip), and starts a fresh `AdamW` optimizer, fresh `LambdaLR` schedule, and fresh `FramePassSampler` at epoch `0`, update `0`.
+   - `--phase-plan` selects the adaptation schedule while leaving `default` unchanged:
+     - `default`: existing three-phase schedule (`phase_a_voxel` -> `phase_b_frozen_vae` -> `phase_c_joint`).
+     - `joint_only`: joint objective (`particle_weight=0.3`) from epoch `0` with all codec and head parameters trainable.
+     - `frozen_encoder`: joint objective (`particle_weight=0.3`) from epoch `0` with `codec.vae.encoder` (parameters and running buffers via `.eval()`) frozen and only `conv_decoder`, `decoder`, and `head` trained.
+   - Optional `--encoder-lr`, `--decoder-lr`, and `--head-lr` set per-component learning rates (for example `--lr 5e-5 --min-lr 5e-5 --warmup 0 --encoder-lr 1e-5` for Recipe B); when omitted, the existing single parameter group is unchanged.
+   - `--resume` retains its exact continuation meaning (continuing the same run from saved optimizer, scheduler, RNG, and sampler state) and refuses a different dataset (checking both frame count and `dataset_identity` frame-list SHA-256) with a clear error pointing to `--init-from`. Combining `--init-from` with `--resume auto` resumes if `out_dir/checkpoints/last_valid.pth` already exists and initializes from `--init-from` otherwise; combining `--init-from` with an explicit `--resume` path is refused.
+3. **Cross-workspace rebinding (`rebind_codec_workspace` and `--rebind-workspace`):**
+   - `rebind_codec_workspace(codec, workspace_min_m, workspace_max_m)` in `baseline/codec.py` updates `codec.cfg`, `vae.bounds_min_world`, `vae.bounds_max_world`, `vae.spacing_fine`, `vae.encoder.{bounds_min,bounds_max,voxel_sizes}`, and `vae.voxel_grid.{bounds_min,bounds_max,spacing,centers,centers_flat}` in place after weight loading while preserving parent `pos_mean` and `pos_std`.
+   - `load_object_codec_checkpoint(..., workspace_min_m=..., workspace_max_m=...)` applies `rebind_codec_workspace` immediately after `load_state_dict`.
+   - `export_latents.py` refuses episodes whose workspace differs from the loaded codec by default (`EpisodeAccessError`), and accepts them only when explicitly requested via `--rebind-workspace` (Python `rebind_workspace=True`, optionally with `--workspace-min`/`--workspace-max`), recording `workspace_rebound=True` and the parent workspace bounds in HDF5 attributes while keeping parent `pos_mean`/`pos_std`.
+   - `train_codec.py --init-from` likewise refuses a workspace mismatch unless `--rebind-workspace` is explicitly passed.
