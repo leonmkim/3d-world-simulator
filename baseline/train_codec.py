@@ -2720,6 +2720,8 @@ def run_frozen_gradient_check(
     render_views_per_step: int | None = None,
     render_obj_alpha: float = DEFAULT_RENDER_OBJ_ALPHA,
     render_obj_band_px: int = DEFAULT_RENDER_OBJ_BAND_PX,
+    render_area_balance: bool = False,
+    view_support: ViewSupportConfig | None = None,
     phase_a: int = DEFAULT_PHASE_A,
     phase_b: int = DEFAULT_PHASE_B,
 ) -> list[dict[str, Any]]:
@@ -2753,6 +2755,8 @@ def run_frozen_gradient_check(
             render_views_per_step=render_views_per_step,
             render_obj_alpha=render_obj_alpha,
             render_obj_band_px=render_obj_band_px,
+            render_area_balance=render_area_balance,
+            view_support=view_support,
         )
         vae_grad_norm = 0.0
         head_grad_norm = 0.0
@@ -3727,11 +3731,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             render_views_per_step=args.render_views_per_step,
             render_obj_alpha=train_cfg.render_obj_alpha,
             render_obj_band_px=train_cfg.render_obj_band_px,
+            render_area_balance=train_cfg.render_area_balance,
+            view_support=train_cfg.view_support_config(),
             phase_a=args.phase_a,
             phase_b=args.phase_b,
         )
         (out / "check_only.json").write_text(
-            json.dumps({"lpips_info": lpips_info, "phases": res}, indent=2) + "\n", encoding="utf-8"
+            json.dumps({"lpips_info": lpips_info, "train_config": train_cfg.to_dict(), "phases": res}, indent=2) + "\n",
+            encoding="utf-8",
         )
         print(json.dumps({"lpips_info": lpips_info, "phases": res}, indent=2), flush=True)
         return 0

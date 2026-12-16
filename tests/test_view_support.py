@@ -31,7 +31,9 @@ from baseline.train_codec import (
     compute_step_loss,
     iter_epoch_prepared_steps,
     load_local_vgg_lpips,
+    main as train_codec_main,
     pool_valid_depth,
+    run_frozen_gradient_check,
     train_loop,
 )
 from baseline.view_support import (
@@ -46,6 +48,7 @@ from baseline.view_support import (
     compute_frame_view_support_from_reader,
     compute_frame_view_support_from_views,
     compute_unknown_pixel_mask,
+    filter_cloud_cells_3d,
     inpaint_unknown_detached,
     project_cloud_to_view,
     render_round_loss_with_support,
@@ -55,6 +58,7 @@ from baseline.view_support import (
 from models.gsplat_render_loss import (
     _dilate,
     render_depth_loss,
+    render_gaussians,
     render_l1_loss,
     render_round_loss,
     ssim_masked_loss,
@@ -397,17 +401,25 @@ def test_rule_b_inpaint_boundary_continuity_and_zero_gradient_cpu() -> None:
     assert float(fill[:, 8, 8:16, :].min().item()) > 0.74
     assert float(fill[:, 8:24, 8:16, :].max().item()) <= 0.8001
 
-    # Now test exact zero gradient from excluded pixels across L1 (with dilated obj band), SSIM, and conv perceptual net
-    rendered = torch.full((1, H, W, 3), 0.3, dtype=torch.float32, requires_grad=True)
+    # Now test exact zero gradient from excluded pixels AND zero artificial boundary jumps when
+    # rendered (flat 0.2) and target (0.8) disagree across the mask cut, using per-image detached fill.
+    rendered = torch.full((1, H, W, 3), 0.2, dtype=torch.float32, requires_grad=True)
     obj_mask = torch.zeros((H, W), dtype=torch.bool)
     obj_mask[8:24, 4:8] = True  # Right next to the excluded region (within 10px dilated foreground band!)
     objd = _dilate(obj_mask, 10)
     assert bool((objd & (~valid[0])).any())  # Confirm dilated band overlaps excluded region
 
     wmap = (valid[0].float() * (1.0 + 9.0 * objd.float())).unsqueeze(0)
+    fill_r = inpaint_unknown_detached(rendered, valid)
+    fill_t = inpaint_unknown_detached(target, valid)
     valid_3 = valid.unsqueeze(-1)
-    rendered_win = torch.where(valid_3, rendered, fill)
-    target_win = torch.where(valid_3, target, fill)
+    rendered_win = torch.where(valid_3, rendered, fill_r)
+    target_win = torch.where(valid_3, target, fill_t)
+
+    # Flat render filled from its own valid side has ZERO artificial jump at the exclusion boundary!
+    max_jump_y = float((rendered_win[:, 1:, :, :] - rendered_win[:, :-1, :, :]).abs().max().item())
+    max_jump_x = float((rendered_win[:, :, 1:, :] - rendered_win[:, :, :-1, :]).abs().max().item())
+    assert max_jump_y < 1e-6 and max_jump_x < 1e-6
 
     l1 = render_l1_loss(rendered_win, target_win, valid_mask=wmap)
     dss = ssim_masked_loss(rendered_win, target_win, weight_map=wmap)
@@ -1033,3 +1045,229 @@ def test_quarantine_rule_cli_and_reconstruct_v1(tmp_path: Path) -> None:
         "lab/ep_occ",
         "148-paper/ep_eval",
     ]
+
+
+def _check_boundary_jumps(raw_hw3: torch.Tensor, filled_hw3: torch.Tensor, valid_hw: torch.Tensor) -> tuple[int, float, float]:
+    """Return (n_created_gt_015, max_filled_bnd_jump, max_raw_bnd_jump) across both image axes."""
+    n_created = 0
+    max_fil_bnd = 0.0
+    max_raw_bnd = 0.0
+    for axis in (0, 1):
+        if axis == 0:
+            d_raw = (raw_hw3[1:, :, :] - raw_hw3[:-1, :, :]).abs().max(dim=-1).values
+            d_fil = (filled_hw3[1:, :, :] - filled_hw3[:-1, :, :]).abs().max(dim=-1).values
+            bnd = valid_hw[1:, :] ^ valid_hw[:-1, :]
+        else:
+            d_raw = (raw_hw3[:, 1:, :] - raw_hw3[:, :-1, :]).abs().max(dim=-1).values
+            d_fil = (filled_hw3[:, 1:, :] - filled_hw3[:, :-1, :]).abs().max(dim=-1).values
+            bnd = valid_hw[:, 1:] ^ valid_hw[:, :-1]
+        n_created += int(((d_raw < 0.01) & (d_fil > 0.15)).sum().item())
+        if bool(bnd.any()):
+            max_fil_bnd = max(max_fil_bnd, float(d_fil[bnd].max().item()))
+            max_raw_bnd = max(max_raw_bnd, float(d_raw[bnd].max().item()))
+    return n_created, max_fil_bnd, max_raw_bnd
+
+
+def test_rule_b_per_image_fill_no_boundary_jumps_synthetic_and_real_probe() -> None:
+    """Verify per-image detached fill eliminates M1 boundary edges on disagreeing inputs and real 148/5 frame 118."""
+    # 1. Synthetic disagreeing render (0.2) vs target (0.8) with interior cut
+    H, W = 64, 64
+    valid = torch.ones((1, H, W), dtype=torch.bool)
+    valid[:, 16:48, 20:44] = False
+    rend_flat = torch.full((1, H, W, 3), 0.2, dtype=torch.float32)
+    targ_flat = torch.full((1, H, W, 3), 0.8, dtype=torch.float32)
+    fill_r = inpaint_unknown_detached(rend_flat, valid)
+    rend_win = torch.where(valid.unsqueeze(-1), rend_flat, fill_r)
+    n_c, max_f, max_r = _check_boundary_jumps(rend_flat[0], rend_win[0], valid[0])
+    assert n_c == 0 and max_f <= max_r + 1e-6
+
+    # 2. Synthetic smooth gradient render with mask cut inside bright target strip
+    yy, xx = torch.meshgrid(torch.linspace(0.0, 0.3, H), torch.linspace(0.0, 0.3, W), indexing="ij")
+    rend_grad = torch.stack([yy, xx, 0.5 * (yy + xx)], dim=-1).unsqueeze(0)
+    fill_g = inpaint_unknown_detached(rend_grad, valid)
+    rend_grad_win = torch.where(valid.unsqueeze(-1), rend_grad, fill_g)
+    n_cg, max_fg, max_rg = _check_boundary_jumps(rend_grad[0], rend_grad_win[0], valid[0])
+    assert n_cg == 0
+    assert max_fg <= max_rg + 0.02
+
+    # 3. Auditor's real-frame probe on 148-crepe-paper-cloth/episode_5 frame 118 when staged locally (pbody/GRASP)
+    candidate_pairs = [
+        (
+            Path("/mnt/data0/leonmkim/wsim_remedy_g/s3_data/148-crepe-paper-cloth/episode_5/episode.h5"),
+            Path("/mnt/data0/leonmkim/wsim_remedy_g/s3_data/model_9.pth"),
+        ),
+        (
+            Path("/mnt/kostas-graid/datasets/leonmkim/belt_perception_shared/world_simulator_baseline_20261215/inputs/three_objects_train_v1/148-crepe-paper-cloth/episode_5/episode.h5"),
+            Path("/mnt/kostas-graid/datasets/leonmkim/runs/world_simulator_baseline_20261215/sprint1/S3/s3-obs-s1701-grasp-fast-r1/grasp_only_checkpoints/model_9.pth"),
+        ),
+    ]
+    if torch.cuda.is_available():
+        for ep_p, ck_p in candidate_pairs:
+            if ep_p.is_file() and ck_p.is_file():
+                device = torch.device("cuda")
+                ck = torch.load(ck_p, map_location="cpu", weights_only=True)
+                codec = build_object_codec(CodecConfig(**ck["codec_config"]), device=device)
+                codec.vae.load_state_dict(ck["model_state_dict"])
+                codec.head.load_state_dict(ck["seed_head_state_dict"])
+                codec.eval()
+                pos_mean = np.asarray(ck["pos_mean"], dtype=np.float32)
+                pos_std = np.asarray(ck["pos_std"], dtype=np.float32)
+                with EpisodeReader(ep_p) as r:
+                    sl = r.slot_for_frame(118)
+                    pts = r.read_frame_points(sl)
+                    views = r.read_frame_render_views(sl)
+                vs_cfg = ViewSupportConfig(rule="both", mode="carbon")
+                sup = compute_frame_view_support_from_views(views, pts.xyz_model_in_bounds, vs_cfg)
+                usable_views = [views[i] for i, s in enumerate(sup) if s.usable]
+                assert usable_views
+                centers = filter_cloud_cells_3d(
+                    pts.xyz_model_in_bounds, cell_m=vs_cfg.voxel_cell_m, min_nbr_points=vs_cfg.min_nbr_points
+                )
+                with torch.no_grad():
+                    p = pts.xyz_model_in_bounds[: codec.cfg.max_points]
+                    c = pts.rgb_u8_in_bounds[: codec.cfg.max_points].astype(np.float32) / 127.5 - 1.0
+                    mean = codec.encode_normalized(
+                        torch.from_numpy(((p - pos_mean) / pos_std)[None]).to(device),
+                        torch.from_numpy(c[None]).to(device),
+                        pos_mean=pos_mean,
+                        pos_std=pos_std,
+                    )
+                    occ_m = codec.vae.encoder._compute_bottleneck_occ_mask(
+                        torch.from_numpy(p).to(device), batch_size=1
+                    )
+                    out = codec.decode_cells(mean, occ_mask_0=occ_m, use_gt_mask=False)
+                    seeds = (out[f"scene_occ_{codec.finest_level}"][:, 0] > 0.0).nonzero(as_tuple=False).long()[
+                        : codec.cfg.max_seeds
+                    ]
+                    rg, _ = codec.head(out["feat_finest"], seeds, codec.bounds_min, codec.spacing_fine)
+                    rgb01 = (rg["rgb"].reshape(-1, 3).clamp(-1, 1) + 1.0) * 0.5
+                    total_created = 0
+                    for v in usable_views:
+                        unk = compute_unknown_pixel_mask(
+                            v, pts.xyz_model_in_bounds, vs_cfg, precomputed_cell_centers=centers
+                        )
+                        valid_hw = torch.from_numpy(~unk).to(device)
+                        rend, _ = render_gaussians(
+                            rg["xyz"].reshape(-1, 3),
+                            rg["scale"].reshape(-1, 3),
+                            rg["opacity"].reshape(-1),
+                            rgb01,
+                            torch.from_numpy(v.viewmat_model).to(device).unsqueeze(0),
+                            torch.from_numpy(v.K_crop).to(device).unsqueeze(0),
+                            v.width,
+                            v.height,
+                            quats=rg["quat"].reshape(-1, 4),
+                        )
+                        fill_real = inpaint_unknown_detached(rend, valid_hw.unsqueeze(0))
+                        win_real = torch.where(valid_hw.unsqueeze(0).unsqueeze(-1), rend, fill_real)
+                        n_cr, max_fb, max_rb = _check_boundary_jumps(rend[0], win_real[0], valid_hw)
+                        total_created += n_cr
+                        assert max_fb <= max_rb + 1e-4, f"{v.name}: filled jump {max_fb} > raw jump {max_rb}"
+                    assert total_created == 0
+                break
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for monitor overlap/coverage rendering probe")
+def test_visibility_monitor_warns_on_zero_overlap_and_coverage_when_all_particles_kept(tmp_path: Path) -> None:
+    """A model keeping 100% of particles at sub-threshold opacity (zero rendered overlap/coverage) MUST warn."""
+    ep = _write_thin_object_episode(tmp_path / "mon_probe.h5", num_frames=1, num_cameras=4, empty_mask_cams={0})
+    device = torch.device("cuda")
+    with ObjectEpisodeDataset([ep]) as ds:
+        pos_mean, pos_std = ds.compute_norm_params(seed=0)
+        codec = build_object_codec(CodecConfig.from_workspace(ds.workspace.min_m, ds.workspace.max_m), device=device)
+
+        # Wrap codec head so every particle is kept (opacity=0.01 > 0.005, small scale) yet rendered alpha << 0.5
+        orig_head_forward = codec.head.forward
+
+        def _faint_head(feat, seeds, bmin, vsize):
+            r, info = orig_head_forward(feat, seeds, bmin, vsize)
+            r = dict(r)
+            r["opacity"] = torch.full_like(r["opacity"], 0.01)
+            r["scale"] = torch.full_like(r["scale"], 0.001)
+            return r, info
+
+        codec.head.forward = _faint_head  # type: ignore[method-assign]
+        # Force intact voxel geometry by patching decode_cells finest occupancy logits to match observed occupancy
+        orig_decode = codec.decode_cells
+
+        def _exact_geom_decode(mean, occ_mask_0=None, use_gt_mask=False):
+            out = orig_decode(mean, occ_mask_0=occ_mask_0, use_gt_mask=use_gt_mask)
+            # Load observed mask from frame 0 to guarantee voxel_iou == 1.0
+            from models.losses import compute_occupancy_targets
+
+            pts0, _, _ = ds.get_frame(0)
+            pts_t = torch.from_numpy(pts0.xyz_model_in_bounds[: codec.cfg.max_points][None]).to(device)
+            obs = compute_occupancy_targets(pts_t, codec.bounds_min, codec.bounds_max, codec.grid_shapes)[-1]
+            out[f"scene_occ_{codec.finest_level}"] = torch.where(obs > 0.5, 5.0, -5.0)
+            return out
+
+        codec.decode_cells = _exact_geom_decode  # type: ignore[method-assign]
+
+        mon = ObjectVisibilityMonitor(
+            ds,
+            pos_mean=pos_mean,
+            pos_std=pos_std,
+            support_cfg=ViewSupportConfig(rule="both", mode="carbon"),
+            out_dir=tmp_path / "mon_out",
+        )
+        rec = mon.evaluate(
+            codec,
+            global_step=250,
+            epoch=10,
+            phase_name="phase_b_frozen_vae",
+            trigger="periodic",
+            seed_active=True,
+            device=device,
+        )
+        obj_stats = next(iter(rec["per_object"].values()))
+        assert obj_stats["visible_fraction"] == 1.0
+        assert obj_stats["mean_voxel_iou"] == 1.0
+        assert obj_stats["supported_overlap"] == 0.0
+        assert obj_stats["supported_coverage"] == 0.0
+        assert obj_stats["low_visibility_warning"] is True
+        assert "supported_overlap" in obj_stats["low_visibility_reasons"]
+        assert "supported_coverage" in obj_stats["low_visibility_reasons"]
+        assert len(rec["warnings"]) == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for --check-only remedy_g GPU check")
+def test_check_only_with_remedy_g_applies_view_filtering_and_unknown_pixels_gpu(tmp_path: Path) -> None:
+    """--check-only --supervision-recipe remedy_g must apply carbon view filtering and unknown-pixel masking."""
+    ep = _write_thin_object_episode(
+        tmp_path / "check_only_ep.h5",
+        num_frames=1,
+        num_cameras=6,
+        empty_mask_cams={0, 1, 2},
+        partial_mask_cams={3},
+    )
+    out_dir = tmp_path / "check_only_out"
+    rc = train_codec_main(
+        [
+            "--train-episodes",
+            str(ep),
+            "--out-dir",
+            str(out_dir),
+            "--supervision-recipe",
+            "remedy_g",
+            "--check-only",
+            "--render-views-per-step",
+            "4",
+            "--device",
+            "cuda",
+        ]
+    )
+    assert rc == 0
+    doc = json.loads((out_dir / "check_only.json").read_text(encoding="utf-8"))
+    assert doc["train_config"]["supervision_recipe"] == "remedy_g"
+    assert doc["train_config"]["support_mode"] == "carbon"
+    assert doc["train_config"]["view_support_rule"] == "both"
+    phase_b = doc["phases"][1]
+    assert phase_b["view_support_rule"] == "both"
+    assert phase_b["render_band_outside_valid"] is False
+    assert phase_b["render_obj_band_px"] == 0
+    assert phase_b["render_obj_alpha"] == 9.0
+    assert phase_b["n_usable_views"] == 3  # 3 empty-mask views excluded out of 6
+    assert phase_b["n_render_views"] == 3
+    assert phase_b["loss_finite"] is True
+    assert phase_b["grad_finite"] is True
+    assert phase_b["weights_unchanged"] is True

@@ -22,9 +22,10 @@ or ``baseline/episode.py``:
 
 - **Rule B (``pixels``):** ``unknown`` pixels are excluded from every image loss term (color L1,
   dilated foreground band via ``band_outside_valid=False``, structural SSIM, perceptual VGG16
-  LPIPS, and depth). For windowed terms (SSIM and LPIPS), excluded pixels in both ``rendered`` and
-  ``target`` are replaced with a detached smooth pull-push continuation of valid ``target`` pixels
-  (``torch.where(valid, rendered, fill_detached)``), preventing artificial boundary edges while
+  LPIPS, and depth). For windowed terms (SSIM and LPIPS), excluded pixels in each image are
+  replaced with a detached smooth pull-push continuation of THAT image's own valid pixels
+  (``rendered`` filled from ``rendered``, ``target`` filled from ``target`` via
+  ``torch.where(valid, img, fill_detached)``), preventing artificial boundary edges while
   guaranteeing **exact zero gradient** on opacity and color from any excluded pixel.
 
 - **``both``:** applies Rule A and Rule B together.
@@ -32,9 +33,9 @@ or ``baseline/episode.py``:
 
 - **``ObjectVisibilityMonitor``:** evaluates fixed per-recording/per-object frames at every
   validation and every ``monitor_every_updates`` (default ``250``) updates, recording kept
-  particles, median and maximum opacity, voxel IoU, and silhouette overlap on supported views, and
-  emitting a clear ``WARNING`` when an object with intact geometry has fewer than 10% of its
-  particles visible.
+  particles, median and maximum opacity, voxel IoU, and silhouette overlap and coverage on
+  supported views, and emitting a clear ``WARNING`` when an object with intact geometry has fewer
+  than 10% of its particles visible or rendered overlap/coverage below 10%.
 """
 
 from __future__ import annotations
@@ -112,6 +113,8 @@ DEFAULT_MONITOR_MAX_RECORDINGS = 64
 DEFAULT_MONITOR_MAX_VIEWS_PER_FRAME = 4
 DEFAULT_MONITOR_GEOM_IOU_MIN = 0.20
 DEFAULT_MONITOR_VISIBLE_FRAC_WARN = 0.10
+DEFAULT_MONITOR_OVERLAP_WARN = 0.10
+DEFAULT_MONITOR_COVERAGE_WARN = 0.10
 
 
 def resolve_supervision_recipe_args(
@@ -776,26 +779,26 @@ def compute_unknown_pixel_mask(
 
 @torch.no_grad()
 def inpaint_unknown_detached(
-    target: torch.Tensor,
+    img: torch.Tensor,
     valid_mask: torch.Tensor,
     *,
     levels: int = 5,
 ) -> torch.Tensor:
-    """Smooth detached pull-push continuation of valid ``target`` pixels into ``~valid_mask``.
+    """Smooth detached pull-push continuation of valid pixels in ``img`` into ``~valid_mask``.
 
-    Used before windowed rendering terms (SSIM and VGG16 LPIPS) so replacing excluded pixels in
-    both ``rendered`` and ``target`` with this detached fill:
-    1. Prevents artificial black step edges at valid/excluded boundaries;
-    2. Yields zero residual inside excluded regions; and
+    Applied independently to ``rendered`` and ``target`` before windowed rendering terms (SSIM and
+    VGG16 LPIPS) so replacing excluded pixels in each image with its own detached continuation:
+    1. Prevents artificial boundary jumps in either image when render and target disagree near a mask cut;
+    2. Preserves continuity on each image's valid side; and
     3. Guarantees identically zero gradient from excluded pixels into rendered opacity/RGB.
     """
     valid = valid_mask.bool()
     if bool(valid.all()):
-        return target.detach()
+        return img.detach()
     if not bool(valid.any()):
-        return torch.zeros_like(target).detach()
+        return torch.zeros_like(img).detach()
 
-    x0 = target.detach().float().permute(0, 3, 1, 2)  # (B, C, H, W)
+    x0 = img.detach().float().permute(0, 3, 1, 2)  # (B, C, H, W)
     m0 = valid.float().unsqueeze(1)  # (B, 1, H, W)
     num_pyr = [x0 * m0]
     den_pyr = [m0]
@@ -824,7 +827,7 @@ def inpaint_unknown_detached(
     for _ in range(4):
         smooth = F.avg_pool2d(F.pad(out, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
         out = torch.where(m0 > 0.5, x0, smooth)
-    return out.permute(0, 2, 3, 1).to(dtype=target.dtype)
+    return out.permute(0, 2, 3, 1).to(dtype=img.dtype)
 
 
 def _area_balanced_weight_map(
@@ -944,12 +947,13 @@ def render_round_loss_with_support(
     **identically zero gradient** to every image term:
     - Color L1: ``band_outside_valid=False``, so even the dilated foreground band has weight 0 on
       excluded pixels.
-    - Structural SSIM (11x11 window): excluded pixels in both ``rendered`` and ``target`` are
-      replaced by ``inpaint_unknown_detached(target, valid)`` before ``ssim_masked_loss(..., wmap)``.
-    - Perceptual LPIPS (VGG16 receptive field): excluded pixels in both ``rendered`` and ``target``
-      are replaced by ``inpaint_unknown_detached(target, valid)`` and passed to
-      ``lpips_masked_loss(..., ones, lpips_fn)``, avoiding artificial black edges while severing
-      all gradient flow from excluded pixels.
+    - Structural SSIM (11x11 window): excluded pixels in ``rendered`` and ``target`` are each
+      replaced by their own detached continuation (``inpaint_unknown_detached(rendered, valid)``
+      and ``inpaint_unknown_detached(target, valid)``) before ``ssim_masked_loss(..., wmap)``.
+    - Perceptual LPIPS (VGG16 receptive field): excluded pixels in ``rendered`` and ``target`` are
+      each replaced by their own detached continuation and passed to
+      ``lpips_masked_loss(..., ones, lpips_fn)``, avoiding artificial boundary edges on either
+      image while severing all gradient flow from excluded pixels.
     """
     g = concat_gaussians(gaussians, bg) if bg is not None else gaussians
     rgb01 = (g["rgb"].clamp(-1, 1) + 1) * 0.5
@@ -999,11 +1003,13 @@ def render_round_loss_with_support(
             wmap = valid.to(rendered.dtype)
         wmap = gripper_weight_map(wmap, cam.get("gripper"), valid_hw, gripper_weight)
 
-        # Sever all gradient flow from excluded pixels and fill smoothly with detached target continuation.
-        fill = inpaint_unknown_detached(target, valid)
+        # Sever all gradient flow from excluded pixels and fill each image from its own valid side
+        # (detached) so neither rendered nor target receives an artificial jump at the mask cut.
+        fill_rendered = inpaint_unknown_detached(rendered, valid)
+        fill_target = inpaint_unknown_detached(target, valid)
         valid_3 = valid.unsqueeze(-1)
-        rendered_win = torch.where(valid_3, rendered, fill)
-        target_win = torch.where(valid_3, target, fill)
+        rendered_win = torch.where(valid_3, rendered, fill_rendered)
+        target_win = torch.where(valid_3, target, fill_target)
 
         rl1 = rl1 + render_l1_loss(rendered_win, target_win, valid_mask=wmap)
 
@@ -1084,6 +1090,8 @@ class ObjectVisibilityMonitor:
         max_views_per_frame: int = DEFAULT_MONITOR_MAX_VIEWS_PER_FRAME,
         geom_iou_min: float = DEFAULT_MONITOR_GEOM_IOU_MIN,
         visible_frac_warn: float = DEFAULT_MONITOR_VISIBLE_FRAC_WARN,
+        overlap_warn: float = DEFAULT_MONITOR_OVERLAP_WARN,
+        coverage_warn: float = DEFAULT_MONITOR_COVERAGE_WARN,
     ) -> None:
         self.dataset = dataset
         self.val_loader = val_loader
@@ -1111,6 +1119,8 @@ class ObjectVisibilityMonitor:
         self.max_views_per_frame = max(1, int(max_views_per_frame))
         self.geom_iou_min = float(geom_iou_min)
         self.visible_frac_warn = float(visible_frac_warn)
+        self.overlap_warn = float(overlap_warn)
+        self.coverage_warn = float(coverage_warn)
         self.probes: list[_MonitorProbe] = self._select_probes(max_recordings=int(max_recordings))
         self._supported_view_positions_cache: dict[int, list[int]] = {}
 
@@ -1268,6 +1278,7 @@ class ObjectVisibilityMonitor:
                                 "max_opacity": 0.0,
                                 "voxel_iou": 0.0,
                                 "supported_overlap": None,
+                                "supported_coverage": None,
                                 "n_supported_views": len(supp_views),
                             }
                         )
@@ -1306,6 +1317,7 @@ class ObjectVisibilityMonitor:
                         median_opacity = 0.0
                         max_opacity = 0.0
                         supp_overlap: float | None = 0.0 if supp_views else None
+                        supp_coverage: float | None = 0.0 if supp_views else None
                     else:
                         r, _ = codec.head(out["feat_finest"], seeds, bmin, vsize)
                         xyz_g = r["xyz"].reshape(-1, 3)
@@ -1334,8 +1346,10 @@ class ObjectVisibilityMonitor:
 
                         if not supp_views:
                             supp_overlap = None
+                            supp_coverage = None
                         elif kept_particles == 0:
                             supp_overlap = 0.0
+                            supp_coverage = 0.0
                         else:
                             k_xyz = xyz_g[kept_mask]
                             k_scale = scale_g[kept_mask]
@@ -1343,6 +1357,7 @@ class ObjectVisibilityMonitor:
                             k_rgb01 = (rgb_g[kept_mask].clamp(-1.0, 1.0) + 1.0) * 0.5
                             k_quat = quat_g[kept_mask]
                             ious: list[float] = []
+                            covs: list[float] = []
                             for v in supp_views:
                                 if v.object_mask is None or not bool(v.object_mask.any()):
                                     continue
@@ -1364,10 +1379,15 @@ class ObjectVisibilityMonitor:
                                 valid_m = v.valid_mask
                                 p_v = pred_sil & valid_m
                                 g_v = gt_sil & valid_m
+                                inter_px = int((p_v & g_v).sum())
                                 u_px = int((p_v | g_v).sum())
+                                g_px = int(g_v.sum())
                                 if u_px > 0:
-                                    ious.append(float((p_v & g_v).sum()) / float(u_px))
+                                    ious.append(float(inter_px) / float(u_px))
+                                if g_px > 0:
+                                    covs.append(float(inter_px) / float(g_px))
                             supp_overlap = float(np.mean(ious)) if ious else None
+                            supp_coverage = float(np.mean(covs)) if covs else None
 
                     per_recording.append(
                         {
@@ -1381,6 +1401,7 @@ class ObjectVisibilityMonitor:
                             "max_opacity": float(max_opacity),
                             "voxel_iou": float(voxel_iou),
                             "supported_overlap": supp_overlap,
+                            "supported_coverage": supp_coverage,
                             "n_supported_views": len(supp_views),
                         }
                     )
@@ -1405,10 +1426,18 @@ class ObjectVisibilityMonitor:
             mean_viou = float(np.mean([r["voxel_iou"] for r in rows]))
             ov_vals = [r["supported_overlap"] for r in rows if r["supported_overlap"] is not None]
             mean_ov = float(np.mean(ov_vals)) if ov_vals else None
+            cov_vals = [r["supported_coverage"] for r in rows if r["supported_coverage"] is not None]
+            mean_cov = float(np.mean(cov_vals)) if cov_vals else None
 
-            low_vis_warning = bool(
-                seed_active and mean_raw > 0.0 and mean_viou >= self.geom_iou_min and vis_frac < self.visible_frac_warn
-            )
+            warn_reasons: list[str] = []
+            if seed_active and mean_raw > 0.0 and mean_viou >= self.geom_iou_min:
+                if vis_frac < self.visible_frac_warn:
+                    warn_reasons.append("visible_fraction")
+                if mean_ov is not None and mean_ov < self.overlap_warn:
+                    warn_reasons.append("supported_overlap")
+                if mean_cov is not None and mean_cov < self.coverage_warn:
+                    warn_reasons.append("supported_coverage")
+            low_vis_warning = bool(warn_reasons)
             per_object[obj_id] = {
                 "num_recordings": len(rows),
                 "mean_raw_particles": round(mean_raw, 2),
@@ -1418,15 +1447,20 @@ class ObjectVisibilityMonitor:
                 "max_opacity": round(max_opac, 6),
                 "mean_voxel_iou": round(mean_viou, 4),
                 "supported_overlap": round(mean_ov, 4) if mean_ov is not None else None,
+                "supported_coverage": round(mean_cov, 4) if mean_cov is not None else None,
                 "low_visibility_warning": low_vis_warning,
+                "low_visibility_reasons": warn_reasons,
             }
             if low_vis_warning:
                 ov_str = f"{mean_ov:.4f}" if mean_ov is not None else "n/a"
+                cov_str = f"{mean_cov:.4f}" if mean_cov is not None else "n/a"
                 msg = (
                     f"WARNING [visibility_monitor] step={global_step} epoch={epoch} trigger={trigger} "
-                    f"object={obj_id}: intact geometry (voxel_iou={mean_viou:.3f}, raw_particles={mean_raw:.0f}) "
-                    f"but only {100.0 * vis_frac:.2f}% visible (kept_particles={mean_kept:.1f}, "
-                    f"median_opacity={med_opac:.5f}, max_opacity={max_opac:.5f}, supported_overlap={ov_str})"
+                    f"object={obj_id} reasons={','.join(warn_reasons)}: intact geometry "
+                    f"(voxel_iou={mean_viou:.3f}, raw_particles={mean_raw:.0f}) "
+                    f"visible={100.0 * vis_frac:.2f}% (kept_particles={mean_kept:.1f}, "
+                    f"median_opacity={med_opac:.5f}, max_opacity={max_opac:.5f}, "
+                    f"supported_overlap={ov_str}, supported_coverage={cov_str})"
                 )
                 warnings.append(msg)
                 print(msg, flush=True)
