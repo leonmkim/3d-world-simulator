@@ -250,9 +250,10 @@ without modifying any file under `deform360/`:
   `restart_state` (epoch, global step, dataset identity, and Python/NumPy/PyTorch RNG states)
   directly inside every atomically written `.pth` checkpoint so a kill at any moment leaves a
   matching model-and-RNG pair (never writing a separate `.restart_state.pt` sidecar; legacy
-  checkpoints without embedded `restart_state` still require a matching-epoch sidecar and
-  refuse torn pairs), and records `draws.tsv`, `noise_draws.tsv`, `rng_states.tsv`,
-  `updates.tsv`, and `curve.tsv`.
+  checkpoints without embedded `restart_state` require a matching-epoch sidecar and refuse
+  both torn pairs and missing sidecars unless `--allow-legacy-missing-restart-state` is passed
+  explicitly), and records `draws.tsv`, `noise_draws.tsv`, `rng_states.tsv`, `updates.tsv`,
+  and `curve.tsv`.
 - **Per-interaction adaptation (`--init-from`):**
   - Loads parent weights and parent `action_mean`/`action_std` via
     `restricted_load_dynamics_checkpoint` (`weights_only=True` with explicit NumPy allowlist)
@@ -273,11 +274,13 @@ without modifying any file under `deform360/`:
     workspace mismatches when `--rebind-workspace` is omitted).
 - **Strict `--resume` identity binding and action-stat preservation:** `--resume` continues
   the same run using restricted loading, binds strictly to the actual input segment files via
-  `dataset_identity["input_files"]` (using manifest TSV `sha256` + byte-size verification via
-  `--manifest-tsv` or sibling `outputs.tsv`/`inputs.tsv` when present, or file SHA-256
-  otherwise), and refuses any differing file (even with identical segment labels) with a
-  message naming the first differing file and recommending `--init-from`. Before
-  `deform360/train.py` builds its datasets, `--resume` also validates the checkpoint's
-  `action_mean`/`action_std` against its model buffers, restores them into
-  `out_dir/action_norm_params.npz` when resuming into a fresh output directory, and refuses
-  conflicting existing `action_norm_params.npz` files.
+  `dataset_identity["input_files"]`, and refuses any differing file (even with identical
+  segment labels) with a message naming the first differing file and recommending `--init-from`.
+  Manifest digests (from `--manifest-tsv` or sibling `outputs.tsv`/`inputs.tsv`) are matched
+  strictly by resolved full path (never basename); unlisted paths are hashed directly, every
+  matched file verifies byte size when provided, a deterministic sample of up to 8 files is
+  verified against real SHA-256 on every run, and on `--resume` of fine-tuning/small runs
+  (`<= 32` files) every file's real SHA-256 is verified. Before `deform360/train.py` builds its
+  datasets, `--resume` also validates the checkpoint's `action_mean`/`action_std` against its
+  model buffers, restores them into `out_dir/action_norm_params.npz` when resuming into a fresh
+  output directory, and refuses conflicting existing `action_norm_params.npz` files.

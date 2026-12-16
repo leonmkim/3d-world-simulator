@@ -466,13 +466,32 @@ class FramePassSampler:
         self.order = self._make_order(self.pass_index)
 
 
-def load_episode_paths_and_digests(path: str | Path) -> tuple[list[Path], dict[str, str]]:
-    """Load episode paths (and optional manifest SHA-256 digests) from a list or TSV file.
+MANIFEST_SPOT_CHECK_COUNT = 8
+RESUME_FULL_VERIFY_MAX_FILES = 32
 
-    When the TSV includes a ``sha256`` column (e.g. ``inputs.tsv`` or ``outputs.tsv``), returns
-    a mapping from path string (raw and resolved) to lowercase hex SHA-256 so 1,456+ file runs
-    bind continuation to verified manifest digests without re-hashing every file at startup.
-    When a ``bytes`` column is also present, verifies file size via ``stat()``.
+
+def _select_manifest_verify_indices(
+    matched_indices: Sequence[int],
+    *,
+    full_verify: bool,
+    sample_size: int = MANIFEST_SPOT_CHECK_COUNT,
+) -> set[int]:
+    n = len(matched_indices)
+    if n == 0:
+        return set()
+    if full_verify or n <= sample_size:
+        return set(matched_indices)
+    if sample_size <= 1:
+        return {matched_indices[0]}
+    positions = {int(round(i * (n - 1) / (sample_size - 1))) for i in range(sample_size)}
+    return {matched_indices[pos] for pos in positions}
+
+
+def load_episode_manifest(path: str | Path) -> tuple[list[Path], dict[str, str], dict[str, int]]:
+    """Load episode paths, resolved-path SHA-256 digests, and optional byte sizes from a list or TSV.
+
+    Digests and sizes are keyed strictly by resolved full path (never basename). When a
+    ``bytes`` or ``size_bytes`` column is present, each listed file's size is checked via ``stat()``.
     """
     p = Path(path)
     lines = [
@@ -485,10 +504,15 @@ def load_episode_paths_and_digests(path: str | Path) -> tuple[list[Path], dict[s
     header = lines[0].split("\t")
     paths: list[Path] = []
     digests: dict[str, str] = {}
+    sizes: dict[str, int] = {}
     if "path" in header:
         col = header.index("path")
         sha_col = header.index("sha256") if "sha256" in header else None
-        bytes_col = header.index("bytes") if "bytes" in header else None
+        bytes_col = (
+            header.index("bytes")
+            if "bytes" in header
+            else (header.index("size_bytes") if "size_bytes" in header else None)
+        )
         for line_no, ln in enumerate(lines[1:], start=2):
             parts = ln.split("\t")
             if len(parts) <= col:
@@ -496,25 +520,32 @@ def load_episode_paths_and_digests(path: str | Path) -> tuple[list[Path], dict[s
             item = Path(parts[col].strip())
             fp = item if item.is_absolute() else (p.parent / item)
             paths.append(fp)
+            resolved_key = str(fp.resolve())
+            if bytes_col is not None and len(parts) > bytes_col and parts[bytes_col].strip():
+                expected_bytes = int(parts[bytes_col].strip())
+                actual_bytes = fp.stat().st_size
+                if actual_bytes != expected_bytes:
+                    raise ValueError(
+                        f"{p}:{line_no}: byte size mismatch for {fp}: got {actual_bytes}, expected {expected_bytes}."
+                    )
+                sizes[resolved_key] = expected_bytes
             if sha_col is not None and len(parts) > sha_col:
                 sha = parts[sha_col].strip().lower()
                 if not sha:
                     raise ValueError(f"{p}:{line_no}: empty sha256 digest for {fp}.")
-                if bytes_col is not None and len(parts) > bytes_col and parts[bytes_col].strip():
-                    expected_bytes = int(parts[bytes_col].strip())
-                    actual_bytes = fp.stat().st_size
-                    if actual_bytes != expected_bytes:
-                        raise ValueError(
-                            f"{p}:{line_no}: byte size mismatch for {fp}: got {actual_bytes}, expected {expected_bytes}."
-                        )
-                digests[str(fp)] = sha
-                digests[str(fp.resolve())] = sha
+                digests[resolved_key] = sha
     else:
         for ln in lines:
             item = Path(ln)
             paths.append(item if item.is_absolute() else (p.parent / item))
     if not paths:
         raise ValueError(f"{p}: episode list file resolved to zero paths.")
+    return paths, digests, sizes
+
+
+def load_episode_paths_and_digests(path: str | Path) -> tuple[list[Path], dict[str, str]]:
+    """Load episode paths (and optional resolved-path manifest SHA-256 digests) from a list or TSV file."""
+    paths, digests, _ = load_episode_manifest(path)
     return paths, digests
 
 
@@ -682,7 +713,8 @@ class ObjectEpisodeDataset:
         allowed_roles: Sequence[str] = tuple(sorted(TRAINING_ROLES)),
         frame_subset: dict[str, Sequence[int]] | None = None,
         frame_subset_tsv: str | Path | None = None,
-        manifest_digests: Mapping[str, str] | None = None,
+        manifest_digests: Mapping[str | Path, str | tuple[str, int] | Mapping[str, Any]] | None = None,
+        manifest_sizes: Mapping[str | Path, int] | None = None,
         max_open_readers: int = DEFAULT_MAX_OPEN_READERS,
         context: str = "ObjectEpisodeDataset",
     ) -> None:
@@ -696,12 +728,36 @@ class ObjectEpisodeDataset:
             else ({k: [int(v) for v in vs] for k, vs in frame_subset.items()} if frame_subset is not None else None)
         )
         self.paths = [Path(p) for p in episode_paths]
-        self._manifest_digests: dict[str, str] = (
-            {str(k): str(v).strip().lower() for k, v in manifest_digests.items()}
-            if manifest_digests is not None
-            else {}
-        )
+        self._manifest_digests: dict[str, str] = {}
+        self._manifest_sizes: dict[str, int] = {}
+        if manifest_digests is not None:
+            for k, v in manifest_digests.items():
+                rk = str(Path(k).resolve())
+                if isinstance(v, Mapping):
+                    sha_val = str(v["sha256"]).strip().lower()
+                    if not sha_val:
+                        raise ValueError(f"{context}: empty manifest sha256 for {k}.")
+                    self._manifest_digests[rk] = sha_val
+                    sz = v.get("bytes", v.get("size_bytes"))
+                    if sz is not None:
+                        self._manifest_sizes[rk] = int(sz)
+                elif isinstance(v, tuple) and len(v) == 2:
+                    sha_val = str(v[0]).strip().lower()
+                    if not sha_val:
+                        raise ValueError(f"{context}: empty manifest sha256 for {k}.")
+                    self._manifest_digests[rk] = sha_val
+                    if v[1] is not None:
+                        self._manifest_sizes[rk] = int(v[1])
+                else:
+                    sha_val = str(v).strip().lower()
+                    if not sha_val:
+                        raise ValueError(f"{context}: empty manifest sha256 for {k}.")
+                    self._manifest_digests[rk] = sha_val
+        if manifest_sizes is not None:
+            for k, sz in manifest_sizes.items():
+                self._manifest_sizes[str(Path(k).resolve())] = int(sz)
         self._cached_dataset_identity: dict[str, Any] | None = None
+        self._cached_dataset_identity_verified_all: bool = False
         self._allowed_roles = tuple(allowed_roles)
         self._context = str(context)
         self._recording_ids: list[str] = []
@@ -773,32 +829,82 @@ class ObjectEpisodeDataset:
     def reader_pool_stats(self) -> dict[str, int]:
         return self._reader_pool.stats()
 
-    def dataset_identity(self) -> dict[str, Any]:
-        """Return a deterministic ``weights_only=True``-safe fingerprint of input files and admitted frames."""
-        if self._cached_dataset_identity is not None:
+    def dataset_identity(
+        self,
+        *,
+        is_resume: bool = False,
+        verify_all_manifest_digests: bool = False,
+    ) -> dict[str, Any]:
+        """Return a deterministic ``weights_only=True``-safe fingerprint of input files and admitted frames.
+
+        Manifest digests are matched strictly by resolved full path (never basename). Every
+        manifest-matched file has its size checked when supplied, a deterministic fixed sample
+        (up to ``MANIFEST_SPOT_CHECK_COUNT``) has its real SHA-256 verified against the manifest,
+        and on ``--resume`` of small/fine-tuning runs (``<= RESUME_FULL_VERIFY_MAX_FILES`` files)
+        every file's real SHA-256 is verified. Unlisted files are hashed directly.
+        """
+        full_verify = bool(
+            verify_all_manifest_digests or (is_resume and len(self.paths) <= RESUME_FULL_VERIFY_MAX_FILES)
+        )
+        if self._cached_dataset_identity is not None and (
+            not full_verify or self._cached_dataset_identity_verified_all
+        ):
             return copy.deepcopy(self._cached_dataset_identity)
         frame_h = hashlib.sha256()
         for ei, slot in self.index:
             frame_h.update(f"{self._recording_ids[ei]}\t{int(self._frame_indices[ei][slot])}\n".encode("utf-8"))
         rec_h = hashlib.sha256()
         files_h = hashlib.sha256()
-        input_files: list[dict[str, str]] = []
+        raw_records: list[dict[str, Any]] = []
+        matched_indices: list[int] = []
         for ei, p in enumerate(self.paths):
             rec_id = self._recording_ids[ei]
             rec_h.update(f"{rec_id}\n".encode("utf-8"))
-            digest = self._manifest_digests.get(str(p)) or self._manifest_digests.get(str(p.resolve()))
+            resolved_key = str(p.resolve())
+            actual_bytes = int(p.stat().st_size)
+            expected_bytes = self._manifest_sizes.get(resolved_key)
+            if expected_bytes is not None and actual_bytes != expected_bytes:
+                raise ValueError(
+                    f"Episode manifest byte size mismatch for {p}: got {actual_bytes}, expected {expected_bytes}."
+                )
+            digest = self._manifest_digests.get(resolved_key)
             if digest is not None:
                 digest_source = "manifest"
+                matched_indices.append(ei)
             else:
                 digest = _sha256_file(p)
                 digest_source = "file_sha256"
-            files_h.update(f"{rec_id}\t{digest}\n".encode("utf-8"))
-            input_files.append(
+            raw_records.append(
                 {
+                    "fp": p,
                     "recording_id": rec_id,
                     "path": str(p),
+                    "size_bytes": actual_bytes,
                     "sha256": digest,
                     "source": digest_source,
+                }
+            )
+
+        verify_indices = _select_manifest_verify_indices(matched_indices, full_verify=full_verify)
+        for ei in sorted(verify_indices):
+            rec = raw_records[ei]
+            actual_sha = _sha256_file(rec["fp"])
+            if actual_sha != rec["sha256"]:
+                raise ValueError(
+                    f"Episode manifest SHA-256 mismatch for {rec['fp']}: "
+                    f"manifest={rec['sha256'][:16]} vs actual={actual_sha[:16]}."
+                )
+
+        input_files: list[dict[str, Any]] = []
+        for rec in raw_records:
+            files_h.update(f"{rec['recording_id']}\t{rec['sha256']}\n".encode("utf-8"))
+            input_files.append(
+                {
+                    "recording_id": rec["recording_id"],
+                    "path": rec["path"],
+                    "size_bytes": rec["size_bytes"],
+                    "sha256": rec["sha256"],
+                    "source": rec["source"],
                 }
             )
         identity = {
@@ -810,6 +916,7 @@ class ObjectEpisodeDataset:
             "input_files": input_files,
         }
         self._cached_dataset_identity = identity
+        self._cached_dataset_identity_verified_all = full_verify or not matched_indices
         return copy.deepcopy(identity)
 
     def allowed_frames(self) -> list[tuple[str, int]]:
@@ -1956,9 +2063,15 @@ def _check_codec_dataset_identity_match(
         for i in range(common_n):
             cf = ckpt_files[i]
             nf = curr_files[i]
-            if str(cf.get("sha256", "")).lower() != str(nf.get("sha256", "")).lower() or str(
-                cf.get("recording_id", "")
-            ) != str(nf.get("recording_id", "")):
+            if (
+                str(cf.get("sha256", "")).lower() != str(nf.get("sha256", "")).lower()
+                or str(cf.get("recording_id", "")) != str(nf.get("recording_id", ""))
+                or (
+                    "size_bytes" in cf
+                    and "size_bytes" in nf
+                    and int(cf["size_bytes"]) != int(nf["size_bytes"])
+                )
+            ):
                 raise ValueError(
                     f"Refusing --resume from {ckpt_path}: input file #{i} differs "
                     f"(ckpt={cf.get('path')!r} sha256={str(cf.get('sha256', ''))[:16]} vs "
@@ -2361,7 +2474,8 @@ def train_loop(
     rebind_workspace: bool = False,
     vgg_weights_path: str | Path | None = None,
     train_frames_tsv: str | Path | None = None,
-    train_manifest_digests: Mapping[str, str] | None = None,
+    train_manifest_digests: Mapping[str | Path, str | tuple[str, int] | Mapping[str, Any]] | None = None,
+    train_manifest_sizes: Mapping[str | Path, int] | None = None,
     attempt_id: str | None = None,
     on_update_hook: Callable[[dict[str, Any]], None] | None = None,
 ) -> Path:
@@ -2407,6 +2521,7 @@ def train_loop(
         workspace=ws,
         frame_subset_tsv=train_frames_tsv,
         manifest_digests=train_manifest_digests,
+        manifest_sizes=train_manifest_sizes,
         max_open_readers=train_cfg.max_open_readers,
         context="train_codec:train",
     ) as train_ds, (
@@ -2421,7 +2536,7 @@ def train_loop(
         )
     ) as val_ds:
         write_frames_tsv(out / "training_frames.tsv", train_ds.allowed_frames())
-        ds_identity = train_ds.dataset_identity()
+        ds_identity = train_ds.dataset_identity(is_resume=(actual_resume_file is not None))
 
         codec = build_object_codec(codec_cfg, device=device)
         optimizer, scheduler = make_optimizer_and_scheduler(codec, train_cfg)
@@ -3022,12 +3137,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     train_episodes: list[str | Path] = []
     train_manifest_digests: dict[str, str] = {}
+    train_manifest_sizes: dict[str, int] = {}
     if args.train_episodes:
         train_episodes.extend(args.train_episodes)
     if args.train_episodes_file is not None:
-        ep_from_file, digests_from_file = load_episode_paths_and_digests(args.train_episodes_file)
+        ep_from_file, digests_from_file, sizes_from_file = load_episode_manifest(args.train_episodes_file)
         train_episodes.extend(ep_from_file)
         train_manifest_digests.update(digests_from_file)
+        train_manifest_sizes.update(sizes_from_file)
     if not train_episodes:
         raise ValueError("Specify --train-episodes and/or --train-episodes-file with at least one episode path.")
 
@@ -3134,6 +3251,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         vgg_weights_path=args.vgg_weights,
         train_frames_tsv=args.train_frames_tsv,
         train_manifest_digests=train_manifest_digests or None,
+        train_manifest_sizes=train_manifest_sizes or None,
         attempt_id=args.attempt_id,
     )
     return 0

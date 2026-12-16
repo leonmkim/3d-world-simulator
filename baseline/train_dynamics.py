@@ -128,11 +128,36 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+MANIFEST_SPOT_CHECK_COUNT = 8
+RESUME_FULL_VERIFY_MAX_FILES = 32
+
+
+def _select_manifest_verify_indices(
+    matched_indices: Sequence[int],
+    *,
+    full_verify: bool,
+    sample_size: int = MANIFEST_SPOT_CHECK_COUNT,
+) -> set[int]:
+    n = len(matched_indices)
+    if n == 0:
+        return set()
+    if full_verify or n <= sample_size:
+        return set(matched_indices)
+    if sample_size <= 1:
+        return {matched_indices[0]}
+    positions = {int(round(i * (n - 1) / (sample_size - 1))) for i in range(sample_size)}
+    return {matched_indices[pos] for pos in positions}
+
+
 def _load_segment_manifest_digests(
     segment_dir: Path,
     manifest_tsv: Path | str | None = None,
-) -> dict[str, str]:
-    """Load precomputed segment SHA-256 digests from an explicit or directory manifest TSV."""
+) -> dict[str, tuple[str, int | None]]:
+    """Load precomputed segment SHA-256 digests keyed strictly by resolved full path.
+
+    Never matches by file basename: a manifest naming files in another directory will not
+    match files in ``segment_dir``.
+    """
     candidates: list[Path] = []
     if manifest_tsv is not None:
         mp = Path(manifest_tsv)
@@ -146,7 +171,7 @@ def _load_segment_manifest_digests(
                 candidates.append(cand)
                 break
 
-    digests: dict[str, str] = {}
+    entries: dict[str, tuple[str, int | None]] = {}
     for mp in candidates:
         lines = [
             ln.strip()
@@ -162,7 +187,11 @@ def _load_segment_manifest_digests(
             continue
         p_col = header.index("path")
         sha_col = header.index("sha256")
-        bytes_col = header.index("bytes") if "bytes" in header else None
+        bytes_col = (
+            header.index("bytes")
+            if "bytes" in header
+            else (header.index("size_bytes") if "size_bytes" in header else None)
+        )
         for line_no, ln in enumerate(lines[1:], start=2):
             parts = ln.split("\t")
             if len(parts) <= max(p_col, sha_col):
@@ -172,18 +201,12 @@ def _load_segment_manifest_digests(
             sha = parts[sha_col].strip().lower()
             if not sha:
                 raise ValueError(f"{mp}:{line_no}: empty sha256 digest for {fp}.")
-            if bytes_col is not None and len(parts) > bytes_col and parts[bytes_col].strip() and fp.is_file():
+            expected_bytes: int | None = None
+            if bytes_col is not None and len(parts) > bytes_col and parts[bytes_col].strip():
                 expected_bytes = int(parts[bytes_col].strip())
-                actual_bytes = fp.stat().st_size
-                if actual_bytes != expected_bytes:
-                    raise ValueError(
-                        f"{mp}:{line_no}: byte size mismatch for {fp}: got {actual_bytes}, expected {expected_bytes}."
-                    )
-            digests[str(fp)] = sha
-            if fp.exists():
-                digests[str(fp.resolve())] = sha
-            digests[fp.name] = sha
-    return digests
+            resolved_key = str(fp.resolve())
+            entries[resolved_key] = (sha, expected_bytes)
+    return entries
 
 
 def compute_segment_dataset_identity(
@@ -191,22 +214,30 @@ def compute_segment_dataset_identity(
     *,
     seq_len: int,
     manifest_tsv: Path | str | None = None,
+    is_resume: bool = False,
+    verify_all_manifest_digests: bool = False,
 ) -> dict[str, Any]:
     """Compute a deterministic ``weights_only=True``-safe fingerprint binding segment files and contents.
 
-    Uses verified manifest SHA-256 digests when supplied (via ``manifest_tsv`` or a sibling
-    ``outputs.tsv``/``inputs.tsv``) to avoid re-hashing 1,456+ files at startup, and falls back
-    to computing each segment file's SHA-256 directly when no manifest digest is available.
+    Manifest digests (from ``manifest_tsv`` or sibling ``outputs.tsv``/``inputs.tsv``) are matched
+    strictly by resolved full path (never basename). Every manifest-matched file has its byte size
+    checked when recorded, a deterministic fixed sample (up to ``MANIFEST_SPOT_CHECK_COUNT``) has
+    its real SHA-256 verified against the manifest, and on ``--resume`` of small/fine-tuning runs
+    (``<= RESUME_FULL_VERIFY_MAX_FILES`` files) every file's real SHA-256 is verified. Any file not
+    named in the manifest is hashed directly.
     """
     folder = Path(segment_dir)
     files = _verify_segment_directory_roles(folder, context="dynamics dataset identity")
-    manifest_digests = _load_segment_manifest_digests(folder, manifest_tsv=manifest_tsv)
+    manifest_entries = _load_segment_manifest_digests(folder, manifest_tsv=manifest_tsv)
     h = hashlib.sha256()
     files_h = hashlib.sha256()
     num_starts = 0
     total_frames = 0
-    input_files: list[dict[str, Any]] = []
-    for fp in files:
+    raw_records: list[dict[str, Any]] = []
+    matched_indices: list[int] = []
+    for idx, fp in enumerate(files):
+        resolved_fp = str(fp.resolve())
+        actual_bytes = int(fp.stat().st_size)
         with h5py.File(fp, "r") as f:
             n_frames = int(len(f["z"]))
             uuid = f.attrs.get("uuid", fp.name)
@@ -219,25 +250,54 @@ def compute_segment_dataset_identity(
             num_starts += starts
             total_frames += n_frames
             h.update(f"{fp.name}\t{uuid_str}\t{n_frames}\n".encode("utf-8"))
-        digest = (
-            manifest_digests.get(str(fp))
-            or manifest_digests.get(str(fp.resolve()))
-            or manifest_digests.get(fp.name)
-        )
-        if digest is not None:
+        m_entry = manifest_entries.get(resolved_fp)
+        if m_entry is not None:
+            digest, expected_bytes = m_entry
+            if expected_bytes is not None and actual_bytes != expected_bytes:
+                raise ValueError(
+                    f"Segment manifest byte size mismatch for {fp}: got {actual_bytes}, expected {expected_bytes}."
+                )
             digest_source = "manifest"
+            matched_indices.append(idx)
         else:
             digest = _sha256_file(fp)
             digest_source = "file_sha256"
-        files_h.update(f"{fp.name}\t{uuid_str}\t{n_frames}\t{digest}\n".encode("utf-8"))
-        input_files.append(
+        raw_records.append(
             {
+                "fp": fp,
                 "name": fp.name,
                 "path": str(fp),
                 "uuid": uuid_str,
                 "num_frames": int(n_frames),
+                "size_bytes": actual_bytes,
                 "sha256": digest,
                 "source": digest_source,
+            }
+        )
+
+    full_verify = bool(verify_all_manifest_digests or (is_resume and len(files) <= RESUME_FULL_VERIFY_MAX_FILES))
+    verify_indices = _select_manifest_verify_indices(matched_indices, full_verify=full_verify)
+    for idx in sorted(verify_indices):
+        rec = raw_records[idx]
+        actual_sha = _sha256_file(rec["fp"])
+        if actual_sha != rec["sha256"]:
+            raise ValueError(
+                f"Segment manifest SHA-256 mismatch for {rec['fp']}: "
+                f"manifest={rec['sha256'][:16]} vs actual={actual_sha[:16]}."
+            )
+
+    input_files: list[dict[str, Any]] = []
+    for rec in raw_records:
+        files_h.update(f"{rec['name']}\t{rec['uuid']}\t{rec['num_frames']}\t{rec['sha256']}\n".encode("utf-8"))
+        input_files.append(
+            {
+                "name": rec["name"],
+                "path": rec["path"],
+                "uuid": rec["uuid"],
+                "num_frames": rec["num_frames"],
+                "size_bytes": rec["size_bytes"],
+                "sha256": rec["sha256"],
+                "source": rec["source"],
             }
         )
     return {
@@ -270,6 +330,11 @@ def _check_dataset_identity_match(
                 str(cf.get("sha256", "")).lower() != str(nf.get("sha256", "")).lower()
                 or int(cf.get("num_frames", -1)) != int(nf.get("num_frames", -2))
                 or str(cf.get("uuid", "")) != str(nf.get("uuid", ""))
+                or (
+                    "size_bytes" in cf
+                    and "size_bytes" in nf
+                    and int(cf["size_bytes"]) != int(nf["size_bytes"])
+                )
             ):
                 raise ValueError(
                     f"Refusing --resume from {ckpt_path}: input segment file #{i} differs "
@@ -312,8 +377,13 @@ def _extract_and_validate_restart_state(
     ckpt_path: Path | str,
     *,
     load_fn=_ORIG_TORCH_LOAD,
+    allow_legacy_missing_restart_state: bool = False,
 ) -> dict[str, Any] | None:
-    """Return validated restart state matching ``ck['epoch']``, refusing mismatched legacy sidecars."""
+    """Return validated restart state matching ``ck['epoch']``.
+
+    Refuses both mismatched legacy sidecars and legacy checkpoints missing their sidecar unless
+    ``allow_legacy_missing_restart_state=True`` is passed explicitly.
+    """
     ck_epoch = int(ck["epoch"])
     embedded = ck.get("restart_state")
     if isinstance(embedded, dict):
@@ -333,7 +403,13 @@ def _extract_and_validate_restart_state(
                 f"sidecar {sidecar} epoch={sc_ep} (incomplete/mismatched checkpoint pair)."
             )
         return sc
-    return None
+    if allow_legacy_missing_restart_state:
+        return None
+    raise ValueError(
+        f"Refusing --resume from legacy checkpoint {ckpt_path}: checkpoint has no embedded restart_state "
+        f"and sidecar {sidecar} is missing. Pass --allow-legacy-missing-restart-state "
+        "(or allow_legacy_missing_restart_state=True) to resume without saved RNG state."
+    )
 
 
 def _extract_and_validate_checkpoint_action_norm(
@@ -578,8 +654,12 @@ def load_parent_dynamics_init(
     }
 
 
-def _find_auto_resume_checkpoint(ckpt_dir: Path) -> Path | None:
-    """Return the newest consistent resumable checkpoint in ``ckpt_dir``, refusing torn pairs."""
+def _find_auto_resume_checkpoint(
+    ckpt_dir: Path,
+    *,
+    allow_legacy_missing_restart_state: bool = False,
+) -> Path | None:
+    """Return the newest consistent resumable checkpoint in ``ckpt_dir``, refusing torn or missing-sidecar legacy pairs."""
     candidates: list[Path] = []
     for name in ("last_valid.pth", "latest.pth"):
         cand = ckpt_dir / name
@@ -601,7 +681,11 @@ def _find_auto_resume_checkpoint(ckpt_dir: Path) -> Path | None:
         try:
             ck = restricted_load_dynamics_checkpoint(cand)
             if isinstance(ck, dict) and "epoch" in ck and "optimizer_state_dict" in ck:
-                _extract_and_validate_restart_state(ck, cand)
+                _extract_and_validate_restart_state(
+                    ck,
+                    cand,
+                    allow_legacy_missing_restart_state=allow_legacy_missing_restart_state,
+                )
                 return cand
         except Exception as exc:
             last_err = exc
@@ -645,6 +729,7 @@ def run_monitored_dynamics_training(
     checkpoint_updates: Sequence[int] | None = None,
     max_open_handles: int = DEFAULT_MAX_OPEN_HANDLES,
     manifest_tsv: Path | str | None = None,
+    allow_legacy_missing_restart_state: bool = False,
     inject_nonfinite_step: int | None = None,
 ) -> dict[str, Any]:
     """Run unchanged ``deform360.train.main()`` with monitoring, seeded draws, ``--init-from``, and update checkpoints."""
@@ -685,20 +770,30 @@ def run_monitored_dynamics_training(
     ckpt_dir = out / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    # Verify roles and compute dataset fingerprint (binding actual segment files) before any training or normalization.
-    ds_identity = compute_segment_dataset_identity(train_dir, seq_len=seq_len, manifest_tsv=manifest_tsv)
+    # Verify roles first, resolve resume target, then compute dataset fingerprint binding actual segment files.
+    _verify_segment_directory_roles(train_dir, context="dynamics training directory")
     if val_dir != train_dir:
         _verify_segment_directory_roles(val_dir, context="dynamics validation directory")
 
     actual_resume_file: Path | None = None
     if resume is not None:
         if str(resume) == "auto":
-            actual_resume_file = _find_auto_resume_checkpoint(ckpt_dir)
+            actual_resume_file = _find_auto_resume_checkpoint(
+                ckpt_dir,
+                allow_legacy_missing_restart_state=allow_legacy_missing_restart_state,
+            )
         else:
             cand = Path(resume)
             if not cand.is_file():
                 raise FileNotFoundError(f"Resume checkpoint not found: {cand}")
             actual_resume_file = cand
+
+    ds_identity = compute_segment_dataset_identity(
+        train_dir,
+        seq_len=seq_len,
+        manifest_tsv=manifest_tsv,
+        is_resume=(actual_resume_file is not None),
+    )
 
     parent_init: dict[str, Any] | None = None
     norm_path = out / "action_norm_params.npz"
@@ -708,7 +803,11 @@ def run_monitored_dynamics_training(
         resume_ck = restricted_load_dynamics_checkpoint(actual_resume_file)
         if not isinstance(resume_ck, dict) or "epoch" not in resume_ck or "optimizer_state_dict" not in resume_ck:
             raise ValueError(f"Invalid resume checkpoint: {actual_resume_file}")
-        resume_rs = _extract_and_validate_restart_state(resume_ck, actual_resume_file)
+        resume_rs = _extract_and_validate_restart_state(
+            resume_ck,
+            actual_resume_file,
+            allow_legacy_missing_restart_state=allow_legacy_missing_restart_state,
+        )
         ckpt_id = resume_ck.get("dataset_identity")
         if ckpt_id is None and isinstance(resume_rs, dict):
             ckpt_id = resume_rs.get("dataset_identity")
@@ -929,7 +1028,12 @@ def run_monitored_dynamics_training(
         with torch.serialization.safe_globals(_numpy_safe_globals_for_trainer_checkpoint()):
             ck = orig_torch_load(f, map_location="cpu", weights_only=True)
         if isinstance(ck, dict) and "epoch" in ck and "optimizer_state_dict" in ck:
-            restart_data = _extract_and_validate_restart_state(ck, f, load_fn=orig_torch_load)
+            restart_data = _extract_and_validate_restart_state(
+                ck,
+                f,
+                load_fn=orig_torch_load,
+                allow_legacy_missing_restart_state=allow_legacy_missing_restart_state,
+            )
             ckpt_id = ck.get("dataset_identity")
             if ckpt_id is None and isinstance(restart_data, dict):
                 ckpt_id = restart_data.get("dataset_identity")
@@ -1295,7 +1399,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument(
         "--manifest-tsv",
         default=None,
-        help="Optional segment manifest TSV (path, sha256[, bytes]) to bind continuation digests without re-hashing every segment file.",
+        help="Optional segment manifest TSV (path, sha256[, bytes]) matched by resolved full path to bind continuation digests without re-hashing every segment file.",
+    )
+    p.add_argument(
+        "--allow-legacy-missing-restart-state",
+        action="store_true",
+        help="Explicitly allow resuming a legacy dynamics checkpoint that has neither embedded restart_state nor a .restart_state.pt sidecar.",
     )
     args = p.parse_args(argv)
 
@@ -1324,6 +1433,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         checkpoint_updates=args.checkpoint_updates,
         max_open_handles=args.max_open_handles,
         manifest_tsv=args.manifest_tsv,
+        allow_legacy_missing_restart_state=args.allow_legacy_missing_restart_state,
     )
     return 0
 
