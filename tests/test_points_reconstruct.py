@@ -53,6 +53,7 @@ def _write_paired_episodes(
     *,
     n_frames: int = 8,
     simulate_blas_perturbation_m: float = 0.0,
+    color_available: bool = True,
 ) -> tuple[Path, Path]:
     """Create a paired (stored full-crop, reconstruct_v1 tight-crop) episode fixture."""
     ws_min = np.array([-0.30, -0.30, -0.30], dtype=np.float64)
@@ -101,7 +102,9 @@ def _write_paired_episodes(
         f.attrs["source_start"] = np.int64(10)
         f.attrs["observation_stop"] = np.int64(10 + n_frames)
         f.attrs["fps"] = np.float64(30.0)
-        f.attrs["color_available"] = np.bool_(True)
+        f.attrs["color_available"] = np.bool_(color_available)
+        if not color_available:
+            f.attrs["absent_modality_reason"] = "geometry_only_test"
         f.attrs["depth_unit_m"] = np.float64(0.001)
         f.attrs["mask_status"] = "object_mask_only"
         f.attrs["exporter_commit"] = "deadbeef"
@@ -140,7 +143,7 @@ def _write_paired_episodes(
         ds_s_depth = gs_img.create_dataset("depth_png", shape=(n_frames, V), dtype=VLEN_U8)
         ds_s_depth.attrs["depth_unit_m"] = np.float64(0.001)
         ds_s_obj = gs_img.create_dataset("object_png", shape=(n_frames, V), dtype=VLEN_U8)
-        ds_s_rgb = gs_img.create_dataset("rgb_png", shape=(n_frames, V), dtype=VLEN_U8)
+        ds_s_rgb = gs_img.create_dataset("rgb_png", shape=(n_frames, V), dtype=VLEN_U8) if color_available else None
 
         gr_img = fr.create_group("images")
         gr_img.attrs["depth_unit_m"] = np.float64(0.001)
@@ -150,7 +153,7 @@ def _write_paired_episodes(
         ds_r_depth = gr_img.create_dataset("depth_png", shape=(n_frames, V), dtype=VLEN_U8)
         ds_r_depth.attrs["depth_unit_m"] = np.float64(0.001)
         ds_r_obj = gr_img.create_dataset("object_png", shape=(n_frames, V), dtype=VLEN_U8)
-        ds_r_rgb = gr_img.create_dataset("rgb_png", shape=(n_frames, V), dtype=VLEN_U8)
+        ds_r_rgb = gr_img.create_dataset("rgb_png", shape=(n_frames, V), dtype=VLEN_U8) if color_available else None
 
         all_xyz, all_uv, all_cam, all_rgb = [], [], [], []
         offsets = [0]
@@ -180,14 +183,16 @@ def _write_paired_episodes(
 
                 ds_s_depth[t, v] = _encode_png_cv2(depth_mm)
                 ds_s_obj[t, v] = _encode_png_cv2(mask.astype(np.uint8) * 255)
-                ds_s_rgb[t, v] = _encode_png_cv2(rgb, is_rgb=True)
+                if ds_s_rgb is not None:
+                    ds_s_rgb[t, v] = _encode_png_cv2(rgb, is_rgb=True)
 
-                active = mask | (depth_mm > 0) | np.any(rgb != 0, axis=-1)
+                active = mask | (depth_mm > 0) | (np.any(rgb != 0, axis=-1) if color_available else False)
                 if not bool(active.any()):
                     ds_r_tight[t, v] = [0, 0, 0, 0]
                     ds_r_depth[t, v] = np.empty((0,), dtype=np.uint8)
                     ds_r_obj[t, v] = np.empty((0,), dtype=np.uint8)
-                    ds_r_rgb[t, v] = np.empty((0,), dtype=np.uint8)
+                    if ds_r_rgb is not None:
+                        ds_r_rgb[t, v] = np.empty((0,), dtype=np.uint8)
                 else:
                     ys = np.flatnonzero(active.any(axis=1))
                     xs = np.flatnonzero(active.any(axis=0))
@@ -195,19 +200,19 @@ def _write_paired_episodes(
                     ds_r_tight[t, v] = [tx0, ty0, tx1, ty1]
                     ds_r_depth[t, v] = _encode_png_cv2(depth_mm[ty0:ty1, tx0:tx1])
                     ds_r_obj[t, v] = _encode_png_cv2(mask[ty0:ty1, tx0:tx1].astype(np.uint8) * 255)
-                    ds_r_rgb[t, v] = _encode_png_cv2(rgb[ty0:ty1, tx0:tx1], is_rgb=True)
+                    if ds_r_rgb is not None:
+                        ds_r_rgb[t, v] = _encode_png_cv2(rgb[ty0:ty1, tx0:tx1], is_rgb=True)
 
             xyz, uv, cam, rgb_pts = reconstruct_frame_points(
                 d_views,
                 m_views,
-                r_views,
+                r_views if color_available else None,
                 K,
                 cTw,
                 crop,
                 np.ones((V,), dtype=np.uint8),
                 depth_unit_m=0.001,
             )
-            assert rgb_pts is not None
             digests.append(compute_frame_points_digest(xyz, uv, cam, rgb_pts))
 
             # Add 5 synthetic out-of-workspace points into stored file only to verify
@@ -225,7 +230,9 @@ def _write_paired_episodes(
             all_xyz.append(np.concatenate([xyz_stored, oob_xyz], axis=0))
             all_uv.append(np.concatenate([uv, oob_uv], axis=0))
             all_cam.append(np.concatenate([cam, oob_cam], axis=0))
-            all_rgb.append(np.concatenate([rgb_pts, oob_rgb], axis=0))
+            if color_available:
+                assert rgb_pts is not None
+                all_rgb.append(np.concatenate([rgb_pts, oob_rgb], axis=0))
             offsets.append(offsets[-1] + len(xyz_stored) + 5)
             n_totals.append(len(xyz) + 5)
             n_ins.append(len(xyz))
@@ -236,7 +243,8 @@ def _write_paired_episodes(
         gs_pts.create_dataset("xyz", data=np.concatenate(all_xyz, axis=0))
         gs_pts.create_dataset("uv", data=np.concatenate(all_uv, axis=0))
         gs_pts.create_dataset("camera", data=np.concatenate(all_cam, axis=0))
-        gs_pts.create_dataset("rgb", data=np.concatenate(all_rgb, axis=0))
+        if color_available:
+            gs_pts.create_dataset("rgb", data=np.concatenate(all_rgb, axis=0))
 
         gr_pts = fr.create_group("points")
         gr_pts.create_dataset("frame_sha256", data=np.array(digests, dtype=object), dtype=UTF8)
@@ -516,3 +524,158 @@ def test_deeper_bounded_prefetch_identical_draws_and_memory_cap(tmp_path: Path) 
         assert a.sampled_view_indices == b.sampled_view_indices
         assert np.array_equal(a.prepared_points.pts1, b.prepared_points.pts1)
         assert np.array_equal(a.prepared_points.rgb1_signed, b.prepared_points.rgb1_signed)
+
+
+def test_m2_prefetch_byte_cap_never_exceeded_when_batches_fit(tmp_path: Path) -> None:
+    """Audit M2 reproduction: admit an incoming batch only if queue + incoming fits;
+    allow a single oversized batch only when the queue is empty; draws identical across depths 0..32."""
+    import time
+
+    _, recon_path = _write_paired_episodes(tmp_path, n_frames=8)
+    mean_r, std_r = compute_norm_params_from_paths([recon_path], n_sample=6, max_pts_per_frame=200, seed=0)
+    phase = phase_schedule(20)
+
+    def _run(prefetch_steps: int, prefetch_max_mb: float, sleep_s: float = 0.0):
+        stats: dict[str, object] = {}
+        out = []
+        with ObjectEpisodeDataset([recon_path]) as ds:
+            with FastEpisodeLoader(ds, cache_mb=0, decode_workers=4) as ld:
+                for step in iter_epoch_prepared_steps(
+                    ld,
+                    ep_start_step=0,
+                    iters=12,
+                    frame_sampler=FramePassSampler(len(ds), seed=3141),
+                    step_rng=np.random.default_rng(3141),
+                    phase=phase,
+                    pos_mean=mean_r,
+                    pos_std=std_r,
+                    max_points=256,
+                    color_aug=False,
+                    render_views_per_step=2,
+                    prefetch_steps=prefetch_steps,
+                    prefetch_max_mb=prefetch_max_mb,
+                    prefetch_stats=stats,
+                ):
+                    out.append(step)
+                    if sleep_s > 0.0:
+                        time.sleep(sleep_s)
+        return out, stats
+
+    ref_steps, _ = _run(prefetch_steps=0, prefetch_max_mb=1024.0)
+    step_sizes = [s.nbytes for s in ref_steps]
+    max_step = max(step_sizes)
+    min_step = min(step_sizes)
+    assert min_step > 0
+
+    # 1. Exact auditor M2 case: cap just above the largest single batch (every batch fits individually,
+    #    no two batches fit together). Queue must NEVER exceed budget_bytes and peak_ready_steps == 1.
+    cap_one_mb = (max_step + 1024) / (1024.0 * 1024.0)
+    steps_one, stats_one = _run(prefetch_steps=8, prefetch_max_mb=cap_one_mb, sleep_s=0.02)
+    assert int(stats_one["peak_ready_bytes"]) <= int(stats_one["budget_bytes"])
+    assert int(stats_one["peak_ready_steps"]) == 1
+
+    # 2. Two-batch cap: 2 batches fit, 3 do not -> peak_ready_bytes <= budget_bytes and peak_ready_steps == 2.
+    cap_two_mb = (2 * max_step + 1024) / (1024.0 * 1024.0)
+    steps_two, stats_two = _run(prefetch_steps=8, prefetch_max_mb=cap_two_mb, sleep_s=0.02)
+    assert int(stats_two["peak_ready_bytes"]) <= int(stats_two["budget_bytes"])
+    assert int(stats_two["peak_ready_steps"]) == 2
+
+    # 3. Genuinely oversized single batch (cap < min_step): allowed only when queue is empty -> peak_ready_steps == 1.
+    cap_tiny_mb = max(1, min_step // 2) / (1024.0 * 1024.0)
+    steps_tiny, stats_tiny = _run(prefetch_steps=8, prefetch_max_mb=cap_tiny_mb, sleep_s=0.02)
+    assert int(stats_tiny["peak_ready_steps"]) == 1
+    assert int(stats_tiny["peak_ready_bytes"]) == max_step
+
+    # 4. Identical draws and batches across depths 0, 1, 2, 8, 16, 32 (and all capped runs).
+    candidates = [
+        ("cap_one", steps_one),
+        ("cap_two", steps_two),
+        ("cap_tiny", steps_tiny),
+    ]
+    for depth in (1, 2, 8, 16, 32):
+        c_steps, _ = _run(prefetch_steps=depth, prefetch_max_mb=1024.0)
+        candidates.append((f"depth_{depth}", c_steps))
+
+    for label, cand in candidates:
+        assert len(cand) == len(ref_steps) == 12, label
+        for a, b in zip(ref_steps, cand):
+            assert a.spec.epoch_step == b.spec.epoch_step, label
+            assert a.spec.ds_idx == b.spec.ds_idx, label
+            assert a.spec.sample_seed == b.spec.sample_seed, label
+            assert a.spec.view_draw_seed == b.spec.view_draw_seed, label
+            assert a.spec.post_step_sampler_state == b.spec.post_step_sampler_state, label
+            assert a.sampled_view_indices == b.sampled_view_indices, label
+            assert np.array_equal(a.prepared_points.pts1, b.prepared_points.pts1), label
+            assert np.array_equal(a.prepared_points.rgb1_signed, b.prepared_points.rgb1_signed), label
+
+
+def test_geometry_only_prefetch_positive_depth_and_byte_cap(tmp_path: Path) -> None:
+    """Audit r2 regression: geometry-only batches (no RGB) must work at positive prefetch depths
+    both with byte cap disabled (0) and enabled, and honor the byte cap cleanly."""
+    import time
+
+    _, geo_path = _write_paired_episodes(tmp_path, n_frames=6, color_available=False)
+    mean_g, std_g = compute_norm_params_from_paths([geo_path], n_sample=6, max_pts_per_frame=200, seed=0)
+    phase = phase_schedule(20)
+
+    def _run(prefetch_steps: int, prefetch_max_mb: float, sleep_s: float = 0.0):
+        stats: dict[str, object] = {}
+        out = []
+        with ObjectEpisodeDataset([geo_path]) as ds:
+            with FastEpisodeLoader(ds, cache_mb=0, decode_workers=4) as ld:
+                for step in iter_epoch_prepared_steps(
+                    ld,
+                    ep_start_step=0,
+                    iters=10,
+                    frame_sampler=FramePassSampler(len(ds), seed=4242),
+                    step_rng=np.random.default_rng(4242),
+                    phase=phase,
+                    pos_mean=mean_g,
+                    pos_std=std_g,
+                    max_points=256,
+                    color_aug=False,
+                    render_views_per_step=2,
+                    prefetch_steps=prefetch_steps,
+                    prefetch_max_mb=prefetch_max_mb,
+                    prefetch_stats=stats,
+                ):
+                    out.append(step)
+                    if sleep_s > 0.0:
+                        time.sleep(sleep_s)
+        return out, stats
+
+    ref_steps, _ = _run(prefetch_steps=0, prefetch_max_mb=0.0)
+    for step in ref_steps:
+        assert step.frame_points.rgb_u8 is None
+        assert step.prepared_points.geometry_only is True
+        assert step.prepared_points.rgb1_signed is not None and np.all(step.prepared_points.rgb1_signed == 0.0)
+        assert step.nbytes > 0
+        for v in step.selected_views:
+            assert v.rgb01 is None
+
+    max_step = max(s.nbytes for s in ref_steps)
+    cap_one_mb = (max_step + 1024) / (1024.0 * 1024.0)
+
+    for depth, cap_mb, sleep_s in (
+        (0, 1024.0, 0.0),
+        (2, 0.0, 0.0),
+        (2, 1024.0, 0.0),
+        (8, 0.0, 0.0),
+        (8, 1024.0, 0.01),
+        (8, cap_one_mb, 0.02),
+    ):
+        cand, stats = _run(prefetch_steps=depth, prefetch_max_mb=cap_mb, sleep_s=sleep_s)
+        if depth > 0 and cap_mb == cap_one_mb:
+            assert int(stats["peak_ready_bytes"]) <= int(stats["budget_bytes"])
+            assert int(stats["peak_ready_steps"]) == 1
+        assert len(cand) == len(ref_steps) == 10
+        for a, b in zip(ref_steps, cand):
+            assert a.spec.ds_idx == b.spec.ds_idx
+            assert a.spec.sample_seed == b.spec.sample_seed
+            assert a.sampled_view_indices == b.sampled_view_indices
+            assert np.array_equal(a.prepared_points.pts1, b.prepared_points.pts1)
+            for va, vb in zip(a.selected_views, b.selected_views):
+                assert va.rgb01 is None and vb.rgb01 is None
+                assert np.array_equal(va.depth_m, vb.depth_m)
+                assert np.array_equal(va.object_mask, vb.object_mask)
+                assert np.array_equal(va.valid_mask, vb.valid_mask)

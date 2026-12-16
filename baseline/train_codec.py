@@ -1234,19 +1234,30 @@ class PreparedStep:
 
     @property
     def nbytes(self) -> int:
-        """Approximate resident byte footprint of this prepared step in memory."""
-        total = int(self.frame_points.compact_nbytes)
+        """Resident numpy array byte footprint of this prepared step in memory."""
+        total = 0
+        fp = self.frame_points
+        for arr in (fp.xyz_world, fp.xyz_model, fp.rgb_u8, fp.in_bounds_mask, fp.camera_index, fp.uv):
+            if arr is not None:
+                total += int(arr.nbytes)
         pp = self.prepared_points
         for arr in (pp.pts1, pp.xyz1_norm, pp.rgb1_signed, pp.xyz2_norm, pp.rgb2_signed):
             if arr is not None:
                 total += int(arr.nbytes)
         for v in self.selected_views:
-            total += (
-                int(v.rgb01.nbytes)
-                + int(v.depth_m.nbytes)
-                + int(v.object_mask.nbytes)
-                + int(v.valid_mask.nbytes)
-            )
+            for arr in (
+                v.K_crop,
+                v.K_full,
+                v.viewmat_model,
+                v.crop_xyxy,
+                v.rgb01,
+                v.depth_m,
+                v.object_mask,
+                v.valid_mask,
+                v.ignore_mask,
+            ):
+                if arr is not None:
+                    total += int(arr.nbytes)
         return total
 
 
@@ -1439,9 +1450,10 @@ def iter_epoch_prepared_steps(
 
     Main thread deterministically advances ``frame_sampler`` and ``step_rng`` strictly within this epoch
     and snapshots exact post-step states on every ``StepSpec`` so checkpoint resume stays bit-identical.
-    When ``prefetch_max_mb > 0``, the ready queue is memory-bounded: the producer pauses once buffered
-    steps reach the byte budget (always allowing at least 1 step so it never deadlocks on a single
-    frame larger than the budget).
+    When ``prefetch_max_mb > 0``, the ready queue is strictly memory-bounded: an incoming prepared
+    step is admitted only when ``ready_bytes + step.nbytes <= budget_bytes``, except that a single
+    oversized step (``step.nbytes > budget_bytes``) is admitted when the ready queue is empty so it
+    can never deadlock.
     """
     depth = max(0, int(prefetch_steps))
     budget_bytes = int(round(max(0.0, float(prefetch_max_mb)) * 1024.0 * 1024.0))
@@ -1514,6 +1526,13 @@ def iter_epoch_prepared_steps(
                 )
                 step_bytes = step.nbytes
                 with cond:
+                    while (
+                        not stop
+                        and budget_bytes > 0
+                        and len(ready_q) >= 1
+                        and (ready_bytes + step_bytes) > budget_bytes
+                    ):
+                        cond.wait()
                     producer_busy = False
                     if stop:
                         return
@@ -1523,6 +1542,9 @@ def iter_epoch_prepared_steps(
                         peak_ready_steps = len(ready_q)
                     if ready_bytes > peak_ready_bytes:
                         peak_ready_bytes = ready_bytes
+                    if prefetch_stats is not None:
+                        prefetch_stats["peak_ready_steps"] = peak_ready_steps
+                        prefetch_stats["peak_ready_bytes"] = peak_ready_bytes
                     cond.notify_all()
         except BaseException as exc:  # pragma: no cover - surfaced on consumer thread
             with cond:
