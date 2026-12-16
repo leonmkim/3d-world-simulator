@@ -56,6 +56,7 @@ from baseline.codec import (
     ObjectCodec,
 )
 from baseline.episode import EpisodeReader, RenderView, _decode_png_mask
+from baseline.points_reconstruct import decode_tight_crop_arrays
 from models.gsplat_render_loss import (
     LPIPS_BATCHED,
     _dilate,
@@ -77,6 +78,15 @@ if TYPE_CHECKING:
 
 VALID_VIEW_SUPPORT_RULES = frozenset({"none", "views", "pixels", "both"})
 VALID_SUPPORT_MODES = frozenset({"legacy", "carbon"})
+
+SUPERVISION_RECIPE_DEFAULT = "default"
+SUPERVISION_RECIPE_REMEDY_G = "remedy_g"
+VALID_SUPERVISION_RECIPES = frozenset({SUPERVISION_RECIPE_DEFAULT, SUPERVISION_RECIPE_REMEDY_G})
+
+REMEDY_G_SUPPORT_MODE = "carbon"
+REMEDY_G_VIEW_SUPPORT_RULE = "both"
+REMEDY_G_OBJ_BAND_PX = 0
+REMEDY_G_OBJ_ALPHA = 9.0  # object pixel weight = 1 + 9 = 10, rim weight = 1 (band 0)
 
 DEFAULT_SUPPORT_MODE = "legacy"
 DEFAULT_SUPPORT_INSIDE_MIN = 0.02
@@ -102,6 +112,85 @@ DEFAULT_MONITOR_MAX_RECORDINGS = 64
 DEFAULT_MONITOR_MAX_VIEWS_PER_FRAME = 4
 DEFAULT_MONITOR_GEOM_IOU_MIN = 0.20
 DEFAULT_MONITOR_VISIBLE_FRAC_WARN = 0.10
+
+
+def resolve_supervision_recipe_args(
+    *,
+    supervision_recipe: str = SUPERVISION_RECIPE_DEFAULT,
+    view_support_rule: str | None = None,
+    support_mode: str | None = None,
+    render_obj_band_px: int | None = None,
+    render_obj_alpha: float | None = None,
+    render_area_balance: bool = False,
+    monitor_every_updates: int | None = None,
+    default_obj_band_px: int = 10,
+    default_obj_alpha: float = 9.0,
+) -> dict[str, Any]:
+    """Resolve CLI/caller supervision options against a named supervision recipe.
+
+    - ``default`` preserves legacy behavior (``view_support_rule="none"``, ``support_mode="legacy"``,
+      ``render_obj_band_px=10``, ``render_obj_alpha=9.0``, ``render_area_balance=False``).
+    - ``remedy_g`` sets Variant G exactly (``support_mode="carbon"``, ``view_support_rule="both"``,
+      ``render_obj_band_px=0``, ``render_obj_alpha=9.0`` [object weight 10, rim weight 1],
+      ``render_area_balance=False``, visibility monitor active by default at 250 updates) and
+      refuses contradictory explicit flags.
+    """
+    if supervision_recipe not in VALID_SUPERVISION_RECIPES:
+        raise ValueError(
+            f"Unsupported supervision_recipe={supervision_recipe!r}; expected one of {sorted(VALID_SUPERVISION_RECIPES)}."
+        )
+    if supervision_recipe == SUPERVISION_RECIPE_REMEDY_G:
+        if render_area_balance:
+            raise ValueError(
+                "Supervision recipe 'remedy_g' keeps area-balanced weighting off; do not pass --render-area-balance."
+            )
+        if view_support_rule is not None and view_support_rule != REMEDY_G_VIEW_SUPPORT_RULE:
+            raise ValueError(
+                f"Supervision recipe 'remedy_g' requires view_support_rule={REMEDY_G_VIEW_SUPPORT_RULE!r}, "
+                f"got {view_support_rule!r}."
+            )
+        if support_mode is not None and support_mode != REMEDY_G_SUPPORT_MODE:
+            raise ValueError(
+                f"Supervision recipe 'remedy_g' requires support_mode={REMEDY_G_SUPPORT_MODE!r}, got {support_mode!r}."
+            )
+        if render_obj_band_px is not None and int(render_obj_band_px) != REMEDY_G_OBJ_BAND_PX:
+            raise ValueError(
+                f"Supervision recipe 'remedy_g' requires render_obj_band_px={REMEDY_G_OBJ_BAND_PX}, "
+                f"got {render_obj_band_px}."
+            )
+        if render_obj_alpha is not None and abs(float(render_obj_alpha) - REMEDY_G_OBJ_ALPHA) > 1e-6:
+            raise ValueError(
+                f"Supervision recipe 'remedy_g' requires render_obj_alpha={REMEDY_G_OBJ_ALPHA} (object weight 10), "
+                f"got {render_obj_alpha}."
+            )
+        if monitor_every_updates is not None and int(monitor_every_updates) < 0:
+            raise ValueError(
+                f"Supervision recipe 'remedy_g' requires the visibility monitor to stay enabled "
+                f"(monitor_every_updates >= 0), got {monitor_every_updates}."
+            )
+        return {
+            "supervision_recipe": SUPERVISION_RECIPE_REMEDY_G,
+            "view_support_rule": REMEDY_G_VIEW_SUPPORT_RULE,
+            "support_mode": REMEDY_G_SUPPORT_MODE,
+            "render_obj_band_px": REMEDY_G_OBJ_BAND_PX,
+            "render_obj_alpha": REMEDY_G_OBJ_ALPHA,
+            "render_area_balance": False,
+            "monitor_every_updates": (
+                DEFAULT_MONITOR_EVERY_UPDATES if monitor_every_updates is None else int(monitor_every_updates)
+            ),
+        }
+
+    return {
+        "supervision_recipe": SUPERVISION_RECIPE_DEFAULT,
+        "view_support_rule": "none" if view_support_rule is None else str(view_support_rule),
+        "support_mode": DEFAULT_SUPPORT_MODE if support_mode is None else str(support_mode),
+        "render_obj_band_px": int(default_obj_band_px) if render_obj_band_px is None else int(render_obj_band_px),
+        "render_obj_alpha": float(default_obj_alpha) if render_obj_alpha is None else float(render_obj_alpha),
+        "render_area_balance": bool(render_area_balance),
+        "monitor_every_updates": (
+            DEFAULT_MONITOR_EVERY_UPDATES if monitor_every_updates is None else int(monitor_every_updates)
+        ),
+    }
 
 
 @dataclass(frozen=True)
@@ -529,18 +618,20 @@ def compute_frame_view_support_from_reader(
         else None
     )
 
-    raw_masks: list[tuple[int, np.ndarray | None, np.ndarray | None]] = []
+    raw_masks: list[tuple[int, np.ndarray | None, np.ndarray | None, np.ndarray | None]] = []
     with reader._io_lock:
         obj_ds = reader._file["images/object_png"] if reader._has_obj_png else None
         ign_ds = reader._file["images/ignore_png"] if reader._has_ignore_png else None
+        tight_ds = reader._file["images/tight_crop_xyxy"] if getattr(reader, "_has_tight_crop", False) else None
         for v in avail_cams:
             vi = int(v)
+            tight_xyxy = np.asarray(tight_ds[slot, vi], dtype=np.int32) if tight_ds is not None else None
             obj_raw = np.asarray(obj_ds[slot, vi], dtype=np.uint8) if obj_ds is not None else None
             ign_raw = np.asarray(ign_ds[slot, vi], dtype=np.uint8) if ign_ds is not None else None
-            raw_masks.append((vi, obj_raw, ign_raw))
+            raw_masks.append((vi, obj_raw, ign_raw, tight_xyxy))
 
-    def _eval_one(item: tuple[int, np.ndarray | None, np.ndarray | None]) -> ViewSupportStats:
-        vi, obj_raw, ign_raw = item
+    def _eval_one(item: tuple[int, np.ndarray | None, np.ndarray | None, np.ndarray | None]) -> ViewSupportStats:
+        vi, obj_raw, ign_raw, tight_xyxy = item
         crop = reader.crop_xyxy[vi]
         x0, y0, x1, y1 = (int(c) for c in crop)
         full_h, full_w = int(reader.image_size_hw[vi, 0]), int(reader.image_size_hw[vi, 1])
@@ -548,7 +639,16 @@ def compute_frame_view_support_from_reader(
 
         obj_mask: np.ndarray | None = None
         if obj_raw is not None:
-            obj_mask = _decode_png_mask(obj_raw, (hc, wc))
+            if tight_xyxy is not None:
+                _, _, obj_mask = decode_tight_crop_arrays(
+                    crop_hw=(hc, wc),
+                    tight_xyxy=tight_xyxy,
+                    depth_png=None,
+                    obj_png=obj_raw,
+                    rgb_png=None,
+                )
+            else:
+                obj_mask = _decode_png_mask(obj_raw, (hc, wc))
 
         ignore_crop: np.ndarray | None = None
         if ign_raw is not None:
@@ -1088,11 +1188,22 @@ class ObjectVisibilityMonitor:
                     decode_pool=decode_pool,
                 )
                 # Supported views with actual object presence for silhouette overlap evaluation.
-                supp_cams = [
-                    s.cam_index
-                    for s in supports
-                    if s.usable and s.object_inside > float(self.overlap_support_cfg.inside_min) and s.mask_coverage >= float(self.overlap_support_cfg.coverage_min)
-                ]
+                if self.overlap_support_cfg.mode == "carbon":
+                    supp_cams = [
+                        s.cam_index
+                        for s in supports
+                        if s.usable
+                        and s.n_points_inside >= int(self.overlap_support_cfg.min_hit_pixels)
+                        and s.mask_coverage >= float(self.overlap_support_cfg.carbon_coverage_min)
+                    ]
+                else:
+                    supp_cams = [
+                        s.cam_index
+                        for s in supports
+                        if s.usable
+                        and s.object_inside > float(self.overlap_support_cfg.inside_min)
+                        and s.mask_coverage >= float(self.overlap_support_cfg.coverage_min)
+                    ]
                 if len(supp_cams) > self.max_views_per_frame:
                     idx = np.linspace(0, len(supp_cams) - 1, self.max_views_per_frame).round().astype(int)
                     supp_cams = [supp_cams[int(i)] for i in sorted(set(idx.tolist()))]

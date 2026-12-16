@@ -77,6 +77,13 @@ from baseline.view_support import (
     DEFAULT_SUPPORT_MODE,
     DEFAULT_SUPPORT_UNKNOWN_CLOSE_PX,
     DEFAULT_SUPPORT_UNKNOWN_DILATE_PX,
+    REMEDY_G_OBJ_ALPHA,
+    REMEDY_G_OBJ_BAND_PX,
+    REMEDY_G_SUPPORT_MODE,
+    REMEDY_G_VIEW_SUPPORT_RULE,
+    SUPERVISION_RECIPE_DEFAULT,
+    SUPERVISION_RECIPE_REMEDY_G,
+    VALID_SUPERVISION_RECIPES,
     VALID_SUPPORT_MODES,
     VALID_VIEW_SUPPORT_RULES,
     ObjectVisibilityMonitor,
@@ -87,6 +94,7 @@ from baseline.view_support import (
     filter_cloud_cells_3d,
     render_round_loss_area_balanced,
     render_round_loss_with_support,
+    resolve_supervision_recipe_args,
     select_usable_view_positions,
 )
 from models.gsplat_render_loss import render_depth_loss, render_round_loss
@@ -122,6 +130,7 @@ DEFAULT_RENDER_BAND_OUTSIDE_VALID = False
 DEFAULT_FAST_LOADER = False
 DEFAULT_CACHE_MB = 4096.0
 DEFAULT_PREFETCH_STEPS = 2
+DEFAULT_PREFETCH_MAX_MB = 1024.0
 DEFAULT_DECODE_WORKERS = 4
 DEFAULT_MAX_OPEN_READERS = 64
 
@@ -988,7 +997,13 @@ class ObjectEpisodeDataset:
         for idx in chosen:
             ei, slot = self.index[int(idx)]
             with self.acquire_reader(ei) as reader:
-                frame_cloud = reader.read_frame_points(slot)
+                frame_cloud = reader.read_frame_points(
+                    slot,
+                    include_aux=False,
+                    compact_in_bounds=True,
+                    need_rgb=False,
+                    verify_digest=True,
+                )
                 rec_id = reader.header.recording_id
             consumed.append((rec_id, int(frame_cloud.frame_index)))
             pts = frame_cloud.xyz_model_in_bounds
@@ -1256,6 +1271,34 @@ class PreparedStep:
     view_sampling_adaptation: bool
     n_usable_views: int | None = None
 
+    @property
+    def nbytes(self) -> int:
+        """Resident numpy array byte footprint of this prepared step in memory."""
+        total = 0
+        fp = self.frame_points
+        for arr in (fp.xyz_world, fp.xyz_model, fp.rgb_u8, fp.in_bounds_mask, fp.camera_index, fp.uv):
+            if arr is not None:
+                total += int(arr.nbytes)
+        pp = self.prepared_points
+        for arr in (pp.pts1, pp.xyz1_norm, pp.rgb1_signed, pp.xyz2_norm, pp.rgb2_signed):
+            if arr is not None:
+                total += int(arr.nbytes)
+        for v in self.selected_views:
+            for arr in (
+                v.K_crop,
+                v.K_full,
+                v.viewmat_model,
+                v.crop_xyxy,
+                v.rgb01,
+                v.depth_m,
+                v.object_mask,
+                v.valid_mask,
+                v.ignore_mask,
+            ):
+                if arr is not None:
+                    total += int(arr.nbytes)
+        return total
+
 
 def plan_step_spec(
     ep_step: int,
@@ -1336,7 +1379,12 @@ class FastEpisodeLoader:
         pts = self.cache.get(key)
         if pts is None:
             with self.dataset.acquire_reader(ei) as reader:
-                pts = reader.read_frame_points(slot, include_aux=False, compact_in_bounds=True)
+                pts = reader.read_frame_points(
+                    slot,
+                    include_aux=False,
+                    compact_in_bounds=True,
+                    decode_pool=self._decode_pool,
+                )
             self.cache.put(key, pts, pts.compact_nbytes)
             return pts, reader
         return pts, self.dataset.peek_reader(ei)
@@ -1485,16 +1533,28 @@ def iter_epoch_prepared_steps(
     color_aug: bool,
     render_views_per_step: int | None,
     prefetch_steps: int = DEFAULT_PREFETCH_STEPS,
+    prefetch_max_mb: float = DEFAULT_PREFETCH_MAX_MB,
     max_consistency_points: int = DEFAULT_MAX_CONSISTENCY_POINTS,
     view_support: ViewSupportConfig | None = None,
+    prefetch_stats: dict[str, Any] | None = None,
 ) -> Iterator[PreparedStep]:
     """Yield ``PreparedStep`` objects for ``range(ep_start_step, iters)``, optionally prefetched on a background thread.
 
     Main thread deterministically advances ``frame_sampler`` and ``step_rng`` strictly within this epoch
     and snapshots exact post-step states on every ``StepSpec`` so checkpoint resume stays bit-identical.
+    When ``prefetch_max_mb > 0``, the ready queue is strictly memory-bounded: an incoming prepared
+    step is admitted only when ``ready_bytes + step.nbytes <= budget_bytes``, except that a single
+    oversized step (``step.nbytes > budget_bytes``) is admitted when the ready queue is empty so it
+    can never deadlock.
     """
     depth = max(0, int(prefetch_steps))
+    budget_bytes = int(round(max(0.0, float(prefetch_max_mb)) * 1024.0 * 1024.0))
     if depth == 0:
+        if prefetch_stats is not None:
+            prefetch_stats["depth"] = 0
+            prefetch_stats["budget_bytes"] = budget_bytes
+            prefetch_stats["peak_ready_steps"] = 0
+            prefetch_stats["peak_ready_bytes"] = 0
         for ep_step in range(ep_start_step, iters):
             spec = plan_step_spec(ep_step, frame_sampler, step_rng, color_aug=color_aug)
             yield loader.prepare_step(
@@ -1510,41 +1570,126 @@ def iter_epoch_prepared_steps(
             )
         return
 
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wsim_prefetch")
-    pending: deque[Future[PreparedStep]] = deque()
+    cond = threading.Condition()
+    spec_q: deque[StepSpec] = deque()
+    ready_q: deque[tuple[PreparedStep, int]] = deque()
+    ready_bytes = 0
+    peak_ready_steps = 0
+    peak_ready_bytes = 0
+    producer_busy = False
+    done_feeding = False
+    stop = False
+    producer_exc: BaseException | None = None
     next_plan = ep_start_step
 
-    def _enqueue() -> None:
-        nonlocal next_plan
-        spec = plan_step_spec(next_plan, frame_sampler, step_rng, color_aug=color_aug)
-        next_plan += 1
-        pending.append(
-            pool.submit(
-                loader.prepare_step,
-                spec,
-                phase=phase,
-                train=True,
-                pos_mean=pos_mean,
-                pos_std=pos_std,
-                max_points=max_points,
-                max_consistency_points=max_consistency_points,
-                render_views_per_step=render_views_per_step,
-                view_support=view_support,
-            )
-        )
+    def _refill_specs_locked() -> None:
+        nonlocal next_plan, done_feeding
+        while next_plan < iters and (len(spec_q) + (1 if producer_busy else 0) + len(ready_q)) < depth:
+            spec = plan_step_spec(next_plan, frame_sampler, step_rng, color_aug=color_aug)
+            next_plan += 1
+            spec_q.append(spec)
+        if next_plan >= iters:
+            done_feeding = True
 
+    def _producer() -> None:
+        nonlocal ready_bytes, peak_ready_steps, peak_ready_bytes, producer_busy, producer_exc
+        try:
+            while True:
+                with cond:
+                    while not stop and (
+                        not spec_q
+                        or (budget_bytes > 0 and len(ready_q) >= 1 and ready_bytes >= budget_bytes)
+                    ):
+                        if done_feeding and not spec_q:
+                            return
+                        cond.wait()
+                    if stop:
+                        return
+                    spec = spec_q.popleft()
+                    producer_busy = True
+                step = loader.prepare_step(
+                    spec,
+                    phase=phase,
+                    train=True,
+                    pos_mean=pos_mean,
+                    pos_std=pos_std,
+                    max_points=max_points,
+                    max_consistency_points=max_consistency_points,
+                    render_views_per_step=render_views_per_step,
+                    view_support=view_support,
+                )
+                step_bytes = step.nbytes
+                with cond:
+                    while (
+                        not stop
+                        and budget_bytes > 0
+                        and len(ready_q) >= 1
+                        and (ready_bytes + step_bytes) > budget_bytes
+                    ):
+                        cond.wait()
+                    producer_busy = False
+                    if stop:
+                        return
+                    ready_q.append((step, step_bytes))
+                    ready_bytes += step_bytes
+                    if len(ready_q) > peak_ready_steps:
+                        peak_ready_steps = len(ready_q)
+                    if ready_bytes > peak_ready_bytes:
+                        peak_ready_bytes = ready_bytes
+                    if prefetch_stats is not None:
+                        prefetch_stats["peak_ready_steps"] = peak_ready_steps
+                        prefetch_stats["peak_ready_bytes"] = peak_ready_bytes
+                    cond.notify_all()
+        except BaseException as exc:  # pragma: no cover - surfaced on consumer thread
+            with cond:
+                producer_busy = False
+                producer_exc = exc
+                cond.notify_all()
+
+    worker = threading.Thread(target=_producer, name="wsim_prefetch", daemon=True)
+    if prefetch_stats is not None:
+        prefetch_stats["depth"] = depth
+        prefetch_stats["budget_bytes"] = budget_bytes
+        prefetch_stats["peak_ready_steps"] = 0
+        prefetch_stats["peak_ready_bytes"] = 0
     try:
-        while next_plan < iters and len(pending) < depth:
-            _enqueue()
-        while pending:
-            fut = pending.popleft()
-            if next_plan < iters:
-                _enqueue()
-            yield fut.result()
+        with cond:
+            _refill_specs_locked()
+            cond.notify_all()
+        worker.start()
+        yielded = 0
+        total_steps = max(0, iters - ep_start_step)
+        while yielded < total_steps:
+            with cond:
+                while not ready_q and producer_exc is None:
+                    cond.wait()
+                if ready_q:
+                    step, step_bytes = ready_q.popleft()
+                    ready_bytes -= step_bytes
+                    if prefetch_stats is not None:
+                        prefetch_stats["peak_ready_steps"] = peak_ready_steps
+                        prefetch_stats["peak_ready_bytes"] = peak_ready_bytes
+                    _refill_specs_locked()
+                    cond.notify_all()
+                else:
+                    assert producer_exc is not None
+                    raise producer_exc
+            yielded += 1
+            yield step
     finally:
-        for fut in pending:
-            fut.cancel()
-        pool.shutdown(wait=True, cancel_futures=True)
+        with cond:
+            stop = True
+            spec_q.clear()
+            ready_q.clear()
+            ready_bytes = 0
+            cond.notify_all()
+        if worker.is_alive():
+            worker.join()
+        if prefetch_stats is not None:
+            prefetch_stats["depth"] = depth
+            prefetch_stats["budget_bytes"] = budget_bytes
+            prefetch_stats["peak_ready_steps"] = peak_ready_steps
+            prefetch_stats["peak_ready_bytes"] = peak_ready_bytes
 
 
 def compute_step_loss(
@@ -2017,12 +2162,14 @@ class TrainConfig:
     fast_loader: bool = DEFAULT_FAST_LOADER
     cache_mb: float = DEFAULT_CACHE_MB
     prefetch_steps: int = DEFAULT_PREFETCH_STEPS
+    prefetch_max_mb: float = DEFAULT_PREFETCH_MAX_MB
     decode_workers: int = DEFAULT_DECODE_WORKERS
     max_open_readers: int = DEFAULT_MAX_OPEN_READERS
     phase_plan: str = PHASE_PLAN_DEFAULT
     encoder_lr: float | None = None
     decoder_lr: float | None = None
     head_lr: float | None = None
+    supervision_recipe: str = SUPERVISION_RECIPE_DEFAULT
     view_support_rule: str = "none"
     support_mode: str = DEFAULT_SUPPORT_MODE
     support_inside_min: float = DEFAULT_SUPPORT_INSIDE_MIN
@@ -2033,6 +2180,28 @@ class TrainConfig:
     render_area_balance: bool = False
     monitor_every_updates: int = DEFAULT_MONITOR_EVERY_UPDATES
     monitor_max_recordings: int = DEFAULT_MONITOR_MAX_RECORDINGS
+
+    def __post_init__(self) -> None:
+        if self.supervision_recipe not in VALID_SUPERVISION_RECIPES:
+            raise ValueError(
+                f"Unsupported supervision_recipe={self.supervision_recipe!r}; "
+                f"expected one of {sorted(VALID_SUPERVISION_RECIPES)}."
+            )
+        if self.supervision_recipe == SUPERVISION_RECIPE_REMEDY_G:
+            if self.render_area_balance:
+                raise ValueError(
+                    "supervision_recipe='remedy_g' disables area-balanced weighting; "
+                    "do not set render_area_balance=True."
+                )
+            if int(self.monitor_every_updates) < 0:
+                raise ValueError(
+                    "supervision_recipe='remedy_g' requires the visibility monitor to stay enabled "
+                    f"(monitor_every_updates >= 0), got {self.monitor_every_updates}."
+                )
+            object.__setattr__(self, "support_mode", REMEDY_G_SUPPORT_MODE)
+            object.__setattr__(self, "view_support_rule", REMEDY_G_VIEW_SUPPORT_RULE)
+            object.__setattr__(self, "render_obj_band_px", REMEDY_G_OBJ_BAND_PX)
+            object.__setattr__(self, "render_obj_alpha", REMEDY_G_OBJ_ALPHA)
 
     def view_support_config(self) -> ViewSupportConfig:
         return ViewSupportConfig(
@@ -2882,6 +3051,7 @@ def train_loop(
                         color_aug=train_cfg.color_aug,
                         render_views_per_step=train_cfg.render_views_per_step,
                         prefetch_steps=train_cfg.prefetch_steps,
+                        prefetch_max_mb=train_cfg.prefetch_max_mb,
                         view_support=view_support_cfg,
                     )
                 else:
@@ -3165,7 +3335,7 @@ def train_loop(
                                     consistency_seed=10_000 + vi,
                                     render_obj_alpha=train_cfg.render_obj_alpha,
                                     render_obj_band_px=train_cfg.render_obj_band_px,
-                                render_area_balance=train_cfg.render_area_balance,
+                                    render_area_balance=train_cfg.render_area_balance,
                                     prepared_points=vprep,
                                     preselected_views=(vviews, v_total_avail, v_sampled_idx, v_adapted),
                                     view_support=view_support_cfg,
@@ -3187,7 +3357,7 @@ def train_loop(
                                     consistency_seed=10_000 + vi,
                                     render_obj_alpha=train_cfg.render_obj_alpha,
                                     render_obj_band_px=train_cfg.render_obj_band_px,
-                                render_area_balance=train_cfg.render_area_balance,
+                                    render_area_balance=train_cfg.render_area_balance,
                                     view_support=view_support_cfg,
                                 )
                             val_losses.append(float(vcomp["total"]))
@@ -3305,8 +3475,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--weight-decay", type=float, default=DEFAULT_WEIGHT_DECAY)
     p.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
     p.add_argument("--render-views-per-step", type=int, default=None)
-    p.add_argument("--render-obj-alpha", type=float, default=DEFAULT_RENDER_OBJ_ALPHA)
-    p.add_argument("--render-obj-band-px", type=int, default=DEFAULT_RENDER_OBJ_BAND_PX)
+    p.add_argument("--render-obj-alpha", type=float, default=None)
+    p.add_argument("--render-obj-band-px", type=int, default=None)
     p.add_argument("--max-nonfinite-steps", type=int, default=1)
     p.add_argument("--color-aug", action="store_true")
     p.add_argument("--norm-params", default=None)
@@ -3350,7 +3520,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--prefetch-steps",
         type=int,
         default=DEFAULT_PREFETCH_STEPS,
-        help="Background step prefetch depth when --fast-loader is enabled (0 disables background prefetch).",
+        help="Background step prefetch depth when --fast-loader is enabled (0 disables background prefetch; e.g. 8 to absorb isolated bulky frames).",
+    )
+    p.add_argument(
+        "--prefetch-max-mb",
+        type=float,
+        default=DEFAULT_PREFETCH_MAX_MB,
+        help="Maximum resident memory in MiB for the background prefetch queue when --fast-loader is enabled (0 disables byte cap).",
     )
     p.add_argument(
         "--decode-workers",
@@ -3359,21 +3535,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Worker threads for parallel PNG decoding when --fast-loader is enabled.",
     )
     p.add_argument(
+        "--supervision-recipe",
+        choices=sorted(VALID_SUPERVISION_RECIPES),
+        default=SUPERVISION_RECIPE_DEFAULT,
+        help=(
+            "Named supervision preset: 'default' preserves legacy behavior; "
+            "'remedy_g' sets exact committee Variant G (support_mode=carbon, view_support_rule=both, "
+            "render_obj_band_px=0, render_obj_alpha=9.0 [object weight 10, rim weight 1], "
+            "area balance off, visibility monitor on)."
+        ),
+    )
+    p.add_argument(
         "--view-support-rule",
         choices=sorted(VALID_VIEW_SUPPORT_RULES),
-        default="none",
+        default=None,
         help="Missing/partial mask handling rule: none (default, bit-identical), views (Rule A), pixels (Rule B), or both.",
     )
     p.add_argument(
         "--support-mode",
         choices=sorted(VALID_SUPPORT_MODES),
-        default=DEFAULT_SUPPORT_MODE,
+        default=None,
         help="Support geometry mode: legacy (raw cloud projections) or carbon (5mm cells, 15mm >=5 pts, 16px/5%/5x5 gate, 7x7 unknown).",
     )
     p.add_argument(
         "--render-area-balance",
         action="store_true",
-        help="Balance foreground and valid background total pixel weight 50/50 per view (no rim dilation).",
+        help="Balance foreground and valid background total pixel weight 50/50 per view (no rim dilation; off by default).",
     )
     p.add_argument(
         "--support-inside-min",
@@ -3408,7 +3595,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument(
         "--monitor-every-updates",
         type=int,
-        default=DEFAULT_MONITOR_EVERY_UPDATES,
+        default=None,
         help="Evaluate fixed-frame per-object/per-recording visibility monitor every N updates (default 250; 0 runs at validation only).",
     )
     p.add_argument(
@@ -3459,6 +3646,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         decoder_levels=args.decoder_levels,
         grid=tuple(args.grid),
     )
+    sup_resolved = resolve_supervision_recipe_args(
+        supervision_recipe=args.supervision_recipe,
+        view_support_rule=args.view_support_rule,
+        support_mode=args.support_mode,
+        render_obj_band_px=args.render_obj_band_px,
+        render_obj_alpha=args.render_obj_alpha,
+        render_area_balance=bool(args.render_area_balance),
+        monitor_every_updates=args.monitor_every_updates,
+        default_obj_band_px=DEFAULT_RENDER_OBJ_BAND_PX,
+        default_obj_alpha=DEFAULT_RENDER_OBJ_ALPHA,
+    )
     train_cfg = TrainConfig(
         n_epochs=args.n_epochs,
         iters=args.iters,
@@ -3477,25 +3675,27 @@ def main(argv: Sequence[str] | None = None) -> int:
         weight_decay=args.weight_decay,
         warmup=args.warmup,
         render_views_per_step=args.render_views_per_step,
-        render_obj_alpha=args.render_obj_alpha,
-        render_obj_band_px=args.render_obj_band_px,
+        render_obj_alpha=sup_resolved["render_obj_alpha"],
+        render_obj_band_px=sup_resolved["render_obj_band_px"],
         max_nonfinite_steps=args.max_nonfinite_steps,
         color_aug=args.color_aug,
         seed=args.seed,
         fast_loader=args.fast_loader,
         cache_mb=args.cache_mb,
         prefetch_steps=args.prefetch_steps,
+        prefetch_max_mb=args.prefetch_max_mb,
         decode_workers=args.decode_workers,
         max_open_readers=args.max_open_readers,
-        view_support_rule=args.view_support_rule,
-        support_mode=args.support_mode,
+        supervision_recipe=sup_resolved["supervision_recipe"],
+        view_support_rule=sup_resolved["view_support_rule"],
+        support_mode=sup_resolved["support_mode"],
         support_inside_min=args.support_inside_min,
         support_coverage_min=args.support_coverage_min,
         support_coverage_dilate_px=args.support_coverage_dilate_px,
         support_unknown_dilate_px=args.support_unknown_dilate_px,
         support_unknown_close_px=args.support_unknown_close_px,
-        render_area_balance=bool(args.render_area_balance),
-        monitor_every_updates=args.monitor_every_updates,
+        render_area_balance=sup_resolved["render_area_balance"],
+        monitor_every_updates=sup_resolved["monitor_every_updates"],
         monitor_max_recordings=args.monitor_max_recordings,
     )
 
@@ -3525,8 +3725,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             lpips_fn=lpips_fn,
             lpips_label=str(lpips_info["label"]),
             render_views_per_step=args.render_views_per_step,
-            render_obj_alpha=args.render_obj_alpha,
-            render_obj_band_px=args.render_obj_band_px,
+            render_obj_alpha=train_cfg.render_obj_alpha,
+            render_obj_band_px=train_cfg.render_obj_band_px,
             phase_a=args.phase_a,
             phase_b=args.phase_b,
         )

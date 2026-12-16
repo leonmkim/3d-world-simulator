@@ -14,18 +14,33 @@ import torch.nn as nn
 
 from baseline.codec import CodecConfig, build_object_codec
 from baseline.episode import EpisodeReader, RenderView, WorkspaceBounds
+from baseline.quarantine import (
+    evaluate_recording_quarantine,
+    main as quarantine_main,
+    scan_manifest_quarantine,
+    write_clean_manifest_tsv,
+    write_quarantined_tsv,
+)
 from baseline.train_codec import (
     FastEpisodeLoader,
+    FramePassSampler,
     ObjectEpisodeDataset,
     PhaseState,
     TrainConfig,
     _choose_view_positions,
     compute_step_loss,
+    iter_epoch_prepared_steps,
     load_local_vgg_lpips,
     pool_valid_depth,
     train_loop,
 )
 from baseline.view_support import (
+    REMEDY_G_OBJ_ALPHA,
+    REMEDY_G_OBJ_BAND_PX,
+    REMEDY_G_SUPPORT_MODE,
+    REMEDY_G_VIEW_SUPPORT_RULE,
+    SUPERVISION_RECIPE_DEFAULT,
+    SUPERVISION_RECIPE_REMEDY_G,
     ObjectVisibilityMonitor,
     ViewSupportConfig,
     compute_frame_view_support_from_reader,
@@ -34,6 +49,7 @@ from baseline.view_support import (
     inpaint_unknown_detached,
     project_cloud_to_view,
     render_round_loss_with_support,
+    resolve_supervision_recipe_args,
     select_usable_view_positions,
 )
 from models.gsplat_render_loss import (
@@ -598,3 +614,422 @@ def test_synthetic_thin_object_empty_masks_collapse_under_none_and_survive_under
     assert len(upd) == 2
     assert all(u["n_usable_views"] == 0 and u["render_skipped_no_usable_views"] is True and u["n_render_views"] == 0 for u in upd)
     assert all(u["stepped"] is True for u in upd)
+
+
+def test_supervision_recipe_remedy_g_preset_and_conflict_refusal() -> None:
+    """Variant G is one named setting; old behavior stays default; area balance stays opt-in and off."""
+    cfg_default = TrainConfig()
+    assert cfg_default.supervision_recipe == SUPERVISION_RECIPE_DEFAULT
+    assert cfg_default.support_mode == "legacy"
+    assert cfg_default.view_support_rule == "none"
+    assert cfg_default.render_obj_band_px == 10
+    assert cfg_default.render_obj_alpha == 9.0
+    assert cfg_default.render_area_balance is False
+
+    cfg_g = TrainConfig(supervision_recipe=SUPERVISION_RECIPE_REMEDY_G)
+    assert cfg_g.supervision_recipe == SUPERVISION_RECIPE_REMEDY_G
+    assert cfg_g.support_mode == REMEDY_G_SUPPORT_MODE == "carbon"
+    assert cfg_g.view_support_rule == REMEDY_G_VIEW_SUPPORT_RULE == "both"
+    assert cfg_g.render_obj_band_px == REMEDY_G_OBJ_BAND_PX == 0
+    assert cfg_g.render_obj_alpha == REMEDY_G_OBJ_ALPHA == 9.0  # object pixel weight = 1 + 9 = 10
+    assert cfg_g.render_area_balance is False
+    assert cfg_g.monitor_every_updates == 250  # visibility monitor on by default with remedy_g
+    # Round-trip through to_dict()
+    assert TrainConfig(**cfg_g.to_dict()) == cfg_g
+
+    # Contradictions refused in TrainConfig and CLI resolver
+    with pytest.raises(ValueError, match="area-balanced"):
+        TrainConfig(supervision_recipe="remedy_g", render_area_balance=True)
+    with pytest.raises(ValueError, match="visibility monitor"):
+        TrainConfig(supervision_recipe="remedy_g", monitor_every_updates=-1)
+
+    res_g = resolve_supervision_recipe_args(supervision_recipe="remedy_g")
+    assert res_g == {
+        "supervision_recipe": "remedy_g",
+        "view_support_rule": "both",
+        "support_mode": "carbon",
+        "render_obj_band_px": 0,
+        "render_obj_alpha": 9.0,
+        "render_area_balance": False,
+        "monitor_every_updates": 250,
+    }
+    for bad_kw in (
+        {"view_support_rule": "views"},
+        {"support_mode": "legacy"},
+        {"render_obj_band_px": 10},
+        {"render_obj_alpha": 0.0},
+        {"render_area_balance": True},
+        {"monitor_every_updates": -1},
+    ):
+        with pytest.raises(ValueError):
+            resolve_supervision_recipe_args(supervision_recipe="remedy_g", **bad_kw)
+
+    # Area weighting remains an opt-in option under default
+    res_area = resolve_supervision_recipe_args(supervision_recipe="default", render_area_balance=True)
+    assert res_area["render_area_balance"] is True
+    assert res_area["view_support_rule"] == "none"
+
+
+def test_carbon_remedy_g_parity_on_reconstruct_v1_tight_crop_and_deeper_prefetch(tmp_path: Path) -> None:
+    """Remedy G (carbon mode) matches bit-for-bit across stored vs reconstruct_v1/tight_crop_v1 and both loaders."""
+    from tests.test_points_reconstruct import _write_paired_episodes
+
+    stored_ep, recon_ep = _write_paired_episodes(tmp_path, n_frames=6, color_available=True)
+    vs_cfg = TrainConfig(supervision_recipe="remedy_g").view_support_config()
+    assert vs_cfg.mode == "carbon" and vs_cfg.rule == "both"
+
+    with EpisodeReader(stored_ep) as r_s, EpisodeReader(recon_ep) as r_r:
+        for slot in range(len(r_s)):
+            pts_s = r_s.read_frame_points(slot, include_aux=False, compact_in_bounds=True)
+            pts_r = r_r.read_frame_points(slot, include_aux=False, compact_in_bounds=True)
+            assert np.array_equal(pts_s.xyz_model_in_bounds, pts_r.xyz_model_in_bounds)
+            sup_s = compute_frame_view_support_from_reader(
+                r_s, slot, pts_s.xyz_model_in_bounds, r_s.available_camera_indices(slot), vs_cfg
+            )
+            sup_r = compute_frame_view_support_from_reader(
+                r_r, slot, pts_r.xyz_model_in_bounds, r_r.available_camera_indices(slot), vs_cfg
+            )
+            assert sup_s == sup_r
+            views_r = r_r.read_frame_render_views(slot)
+            sup_r_views = compute_frame_view_support_from_views(views_r, pts_r.xyz_model_in_bounds, vs_cfg)
+            assert sup_r == sup_r_views
+
+    # Deeper memory-bounded prefetch (prefetch_steps=4) under remedy_g matches bit-for-bit between stored & compact
+    phase_b = PhaseState(
+        epoch=10, name="phase_b_frozen_vae", seed_active=True, vae_frozen=True, particle_weight=1.0, encoder_frozen=True
+    )
+    pm = np.zeros(3, dtype=np.float32)
+    ps = np.ones(3, dtype=np.float32)
+    with (
+        ObjectEpisodeDataset([stored_ep]) as ds_s,
+        ObjectEpisodeDataset([recon_ep]) as ds_r,
+        FastEpisodeLoader(ds_s, cache_mb=64.0, decode_workers=2) as fl_s,
+        FastEpisodeLoader(ds_r, cache_mb=64.0, decode_workers=2) as fl_r,
+    ):
+        pf_stats: dict[str, int] = {}
+        steps_s = list(
+            iter_epoch_prepared_steps(
+                fl_s,
+                ep_start_step=0,
+                iters=6,
+                frame_sampler=FramePassSampler(len(ds_s), seed=1701),
+                step_rng=np.random.default_rng(1701),
+                phase=phase_b,
+                pos_mean=pm,
+                pos_std=ps,
+                max_points=50_000,
+                color_aug=False,
+                render_views_per_step=1,
+                prefetch_steps=4,
+                prefetch_max_mb=64.0,
+                view_support=vs_cfg,
+            )
+        )
+        steps_r = list(
+            iter_epoch_prepared_steps(
+                fl_r,
+                ep_start_step=0,
+                iters=6,
+                frame_sampler=FramePassSampler(len(ds_r), seed=1701),
+                step_rng=np.random.default_rng(1701),
+                phase=phase_b,
+                pos_mean=pm,
+                pos_std=ps,
+                max_points=50_000,
+                color_aug=False,
+                render_views_per_step=1,
+                prefetch_steps=4,
+                prefetch_max_mb=64.0,
+                view_support=vs_cfg,
+                prefetch_stats=pf_stats,
+            )
+        )
+        assert pf_stats["depth"] == 4
+        assert len(steps_s) == len(steps_r) == 6
+        for ss, sr in zip(steps_s, steps_r):
+            assert ss.sampled_view_indices == sr.sampled_view_indices
+            assert ss.n_usable_views == sr.n_usable_views
+            assert np.array_equal(ss.prepared_points.pts1, sr.prepared_points.pts1)
+            for vs, vr in zip(ss.selected_views, sr.selected_views):
+                assert np.array_equal(vs.object_mask, vr.object_mask)
+                assert np.array_equal(
+                    compute_unknown_pixel_mask(vs, ss.frame_points.xyz_model_in_bounds, vs_cfg),
+                    compute_unknown_pixel_mask(vr, sr.frame_points.xyz_model_in_bounds, vs_cfg),
+                )
+
+
+def _write_quarantine_fixture(
+    path: Path,
+    *,
+    recording_id: str,
+    role: str = "development_train",
+    corrupted: bool = False,
+    robot_occluded: bool = False,
+    compact_reconstruct: bool = False,
+    num_frames: int = 5,
+) -> Path:
+    """Create a stored-point or reconstruct_v1/tight_crop_v1 episode for testing the quarantine rule."""
+    from baseline.points_reconstruct import (
+        IMAGE_LAYOUT_TIGHT_CROP_V1,
+        POINTS_LAYOUT_RECONSTRUCT_V1,
+        compute_frame_points_digest,
+        reconstruct_frame_points,
+    )
+
+    H, W = 96, 96
+    V = 2
+    center = (DEFORM_LO.astype(np.float64) + DEFORM_HI.astype(np.float64)) * 0.5
+    K = np.zeros((V, 3, 3), dtype=np.float64)
+    cam_T_w = np.zeros((V, 4, 4), dtype=np.float64)
+    crops = np.repeat(np.array([[0, 0, W, H]], dtype=np.int32), V, axis=0)
+    img_hw = np.repeat(np.array([[H, W]], dtype=np.int32), V, axis=0)
+    for v in range(V):
+        K[v] = np.array([[110.0, 0.0, W * 0.5], [0.0, 110.0, H * 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+        ang = 0.4 * v
+        cam_pos = center + np.array([0.45 * np.sin(ang), -0.45 * np.cos(ang), 0.10], dtype=np.float64)
+        cam_T_w[v] = _look_at_viewmat(cam_pos, center)
+
+    # Dense in-bounds patch for cam 0 & cam 1 masks
+    # Create depth + mask on cam 0 that reconstructs an in-bounds object patch (plus extra points if corrupted)
+    if corrupted:
+        # Large dense in-bounds patch spanning much of image (pixels [15:80, 15:80]),
+        # while cam 1 mask only covers a tiny [15:30, 15:30] corner (so > 75% of projected cells fall outside mask!)
+        # AND add out-of-workspace points (or out-of-bounds count in reconstruct_v1) so in_bounds_frac ~ 0.40 < 0.70.
+        obj_cam0 = np.zeros((H, W), dtype=bool)
+        obj_cam0[18:78, 18:78] = True
+        obj_cam1 = np.zeros((H, W), dtype=bool)
+        obj_cam1[42:54, 42:54] = True
+    else:
+        obj_cam0 = np.zeros((H, W), dtype=bool)
+        obj_cam0[36:60, 36:60] = True
+        obj_cam1 = np.zeros((H, W), dtype=bool)
+        obj_cam1[36:60, 36:60] = True
+
+    depth_mm_views = []
+    mask_views = []
+    rgb_views = []
+    ign_views = []
+    # Put points on the plane at z = 0.46 m in cam 0 (right at center, strictly inside DEFORM workspace)
+    for v, om_base in enumerate((obj_cam0, obj_cam1)):
+        ign = np.zeros((H, W), dtype=bool)
+        om = om_base.copy()
+        if robot_occluded and v == 1:
+            # Robot occludes 75% of the object in cam 1 -> outside O_v alone is ~0.75 (>0.60),
+            # but outside (O_v | I_v) is ~0.0 (NOT corrupted!).
+            ign[36:60, 42:60] = True
+            om[36:60, 42:60] = False
+        d_mm = np.where(om, 460, 0).astype(np.uint16)
+        rgb = np.zeros((H, W, 3), dtype=np.uint8)
+        rgb[om] = np.array([200, 80, 60], dtype=np.uint8)
+        depth_mm_views.append(d_mm)
+        mask_views.append(om)
+        rgb_views.append(rgb)
+        ign_views.append(ign)
+
+    # Rebuild with V = 3 views when corrupted so cam 0 supplies dense cloud and cams 1,2 have tiny masks (>80% outside)
+    if corrupted:
+        V = 3
+        K = np.zeros((V, 3, 3), dtype=np.float64)
+        cam_T_w = np.zeros((V, 4, 4), dtype=np.float64)
+        crops = np.repeat(np.array([[0, 0, W, H]], dtype=np.int32), V, axis=0)
+        img_hw = np.repeat(np.array([[H, W]], dtype=np.int32), V, axis=0)
+        for v in range(V):
+            K[v] = np.array([[110.0, 0.0, W * 0.5], [0.0, 110.0, H * 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+            ang = 0.05 * (v - 1)
+            cam_pos = center + np.array([0.45 * np.sin(ang), -0.45 * np.cos(ang), 0.02], dtype=np.float64)
+            cam_T_w[v] = _look_at_viewmat(cam_pos, center)
+        om_big = np.zeros((H, W), dtype=bool)
+        om_big[18:78, 18:78] = True
+        om_tiny = np.zeros((H, W), dtype=bool)
+        om_tiny[40:56, 40:56] = True
+        mask_views = [om_big, om_tiny, om_tiny]
+        depth_mm_views = [np.where(m, 450, 0).astype(np.uint16) for m in mask_views]
+        rgb_views = [np.where(m[..., None], np.array([200, 80, 60], dtype=np.uint8), 0) for m in mask_views]
+        ign_views = [np.zeros((H, W), dtype=bool) for _ in range(V)]
+
+    xyz_rec, uv_rec, cam_rec, rgb_rec = reconstruct_frame_points(
+        depth_mm_views,
+        mask_views,
+        rgb_views,
+        K,
+        cam_T_w,
+        crops,
+        np.ones(V, dtype=np.uint8),
+        depth_unit_m=0.001,
+    )
+    n_in = int(len(xyz_rec))
+    n_oob = int(n_in * 2) if corrupted else 0  # in_bounds_frac = 1/3 = 0.333 < 0.70 when corrupted
+    n_tot = n_in + n_oob
+
+    vlen_u8 = h5py.vlen_dtype(np.uint8)
+    utf8 = h5py.string_dtype(encoding="utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(path, "w") as f:
+        f.attrs["format_version"] = "wsim_episode_v1"
+        f.attrs["source"] = "deform360"
+        f.attrs["recording_id"] = recording_id
+        f.attrs["case_id"] = "case_eval" if role == "evaluation_fit" else ""
+        f.attrs["role"] = role
+        f.attrs["first_frame"] = 0
+        f.attrs["split_frame"] = num_frames
+        f.attrs["end_frame"] = num_frames
+        f.attrs["source_start"] = 0
+        f.attrs["observation_stop"] = num_frames
+        f.attrs["fps"] = 30.0
+        f.attrs["color_available"] = True
+        f.attrs["mask_status"] = "qualified"
+        f.attrs["exporter_commit"] = "test"
+        f.attrs["object_id"] = recording_id.split("/")[0]
+        f.attrs["workspace_min_m"] = DEFORM_LO
+        f.attrs["workspace_max_m"] = DEFORM_HI
+        f.attrs["depth_unit_m"] = 0.001
+        f.create_dataset("model_T_world", data=np.eye(4, dtype=np.float64))
+        f.create_dataset("frames/index", data=np.arange(num_frames, dtype=np.int64))
+        f.create_dataset("cameras/name", data=np.array([f"cam_{v:02d}".encode() for v in range(V)]))
+        f.create_dataset("cameras/K", data=K)
+        f.create_dataset("cameras/camera_T_world", data=cam_T_w)
+        f.create_dataset("cameras/image_size_hw", data=img_hw)
+        f.create_dataset("exposures/available", data=np.ones((num_frames, V), dtype=np.uint8))
+
+        g_img = f.create_group("images")
+        g_img.create_dataset("crop_xyxy", data=crops)
+        rgb_ds = g_img.create_dataset("rgb_png", shape=(num_frames, V), dtype=vlen_u8)
+        obj_ds = g_img.create_dataset("object_png", shape=(num_frames, V), dtype=vlen_u8)
+        depth_ds = g_img.create_dataset("depth_png", shape=(num_frames, V), dtype=vlen_u8)
+        ign_ds = g_img.create_dataset("ignore_png", shape=(num_frames, V), dtype=vlen_u8)
+
+        if compact_reconstruct:
+            f.attrs["points_layout"] = POINTS_LAYOUT_RECONSTRUCT_V1
+            f.attrs["image_layout"] = IMAGE_LAYOUT_TIGHT_CROP_V1
+            g_img.attrs["image_layout"] = IMAGE_LAYOUT_TIGHT_CROP_V1
+            tight_ds = g_img.create_dataset("tight_crop_xyxy", shape=(num_frames, V, 4), dtype=np.int32)
+            for t in range(num_frames):
+                for v in range(V):
+                    ys, xs = np.nonzero(mask_views[v])
+                    if len(ys) == 0:
+                        tight_ds[t, v] = np.array([0, 0, 0, 0], dtype=np.int32)
+                        obj_ds[t, v] = np.zeros((0,), dtype=np.uint8)
+                        depth_ds[t, v] = np.zeros((0,), dtype=np.uint8)
+                        rgb_ds[t, v] = np.zeros((0,), dtype=np.uint8)
+                    else:
+                        tx0, ty0, tx1, ty1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+                        tight_ds[t, v] = np.array([tx0, ty0, tx1, ty1], dtype=np.int32)
+                        obj_ds[t, v] = _encode_png((mask_views[v][ty0:ty1, tx0:tx1].astype(np.uint8) * 255))
+                        depth_ds[t, v] = _encode_png(depth_mm_views[v][ty0:ty1, tx0:tx1])
+                        rgb_ds[t, v] = _encode_png(rgb_views[v][ty0:ty1, tx0:tx1])
+                    ign_ds[t, v] = _encode_png(ign_views[v].astype(np.uint8) * 255)
+            digest = compute_frame_points_digest(xyz_rec, uv_rec, cam_rec, rgb_rec)
+            g_pts = f.create_group("points")
+            g_pts.attrs["points_layout"] = POINTS_LAYOUT_RECONSTRUCT_V1
+            g_pts.create_dataset("frame_sha256", data=np.array([digest] * num_frames, dtype=object), dtype=utf8)
+            g_pts.create_dataset("n_points_total", data=np.full((num_frames,), n_tot, dtype=np.int64))
+            g_pts.create_dataset("n_points_in_bounds", data=np.full((num_frames,), n_in, dtype=np.int64))
+            g_pts.create_dataset("n_points_out_of_bounds", data=np.full((num_frames,), n_oob, dtype=np.int64))
+        else:
+            for t in range(num_frames):
+                for v in range(V):
+                    obj_ds[t, v] = _encode_png(mask_views[v].astype(np.uint8) * 255)
+                    depth_ds[t, v] = _encode_png(depth_mm_views[v])
+                    rgb_ds[t, v] = _encode_png(rgb_views[v])
+                    ign_ds[t, v] = _encode_png(ign_views[v].astype(np.uint8) * 255)
+            if n_oob > 0:
+                oob_pts = np.tile(np.array([[5.0, 5.0, 5.0]], dtype=np.float32), (n_oob, 1))
+                oob_rgb = np.zeros((n_oob, 3), dtype=np.uint8)
+                frame_xyz = np.concatenate([xyz_rec, oob_pts], axis=0)
+                frame_rgb = np.concatenate([rgb_rec, oob_rgb], axis=0)
+            else:
+                frame_xyz = xyz_rec
+                frame_rgb = rgb_rec
+            offsets = np.arange(0, (num_frames + 1) * len(frame_xyz), len(frame_xyz), dtype=np.int64)
+            f.create_dataset("points/offsets", data=offsets)
+            f.create_dataset("points/xyz", data=np.concatenate([frame_xyz] * num_frames, axis=0))
+            f.create_dataset("points/rgb", data=np.concatenate([frame_rgb] * num_frames, axis=0))
+    return path
+
+
+def test_quarantine_rule_cli_and_reconstruct_v1(tmp_path: Path) -> None:
+    """Quarantine rule catches corrupted training clouds on stored AND compact files, spares robot-occluded & eval."""
+    ep_clean_stored = _write_quarantine_fixture(
+        tmp_path / "clean_stored.h5", recording_id="001-rope/ep0", corrupted=False, compact_reconstruct=False
+    )
+    ep_clean_compact = _write_quarantine_fixture(
+        tmp_path / "clean_compact.h5", recording_id="001-rope/ep1", corrupted=False, compact_reconstruct=True
+    )
+    ep_occ_train = _write_quarantine_fixture(
+        tmp_path / "robot_occluded.h5", recording_id="lab/ep_occ", corrupted=False, robot_occluded=True, compact_reconstruct=False
+    )
+    ep_bad_stored = _write_quarantine_fixture(
+        tmp_path / "corrupt_stored.h5", recording_id="148-paper/ep4_stored", corrupted=True, compact_reconstruct=False
+    )
+    ep_bad_compact = _write_quarantine_fixture(
+        tmp_path / "corrupt_compact.h5", recording_id="148-paper/ep4_compact", corrupted=True, compact_reconstruct=True
+    )
+    ep_bad_eval = _write_quarantine_fixture(
+        tmp_path / "corrupt_eval.h5",
+        recording_id="148-paper/ep_eval",
+        role="evaluation_fit",
+        corrupted=True,
+        compact_reconstruct=True,
+    )
+
+    manifest = tmp_path / "inputs.tsv"
+    manifest.write_text(
+        "path\trecording_id\trole\n"
+        f"{ep_clean_stored.name}\t001-rope/ep0\tdevelopment_train\n"
+        f"{ep_clean_compact.name}\t001-rope/ep1\tdevelopment_train\n"
+        f"{ep_occ_train.name}\tlab/ep_occ\tdevelopment_train\n"
+        f"{ep_bad_stored.name}\t148-paper/ep4_stored\tdevelopment_train\n"
+        f"{ep_bad_compact.name}\t148-paper/ep4_compact\tdevelopment_train\n"
+        f"{ep_bad_eval.name}\t148-paper/ep_eval\tevaluation_fit\n",
+        encoding="utf-8",
+    )
+
+    q_tsv = tmp_path / "quarantined.tsv"
+    all_tsv = tmp_path / "all_scan.tsv"
+    clean_tsv = tmp_path / "clean_inputs.tsv"
+    rc = quarantine_main([
+        "--manifest", str(manifest),
+        "--out", str(q_tsv),
+        "--all-out", str(all_tsv),
+        "--clean-manifest-out", str(clean_tsv),
+        "--decode-workers", "2",
+    ])
+    assert rc == 0
+    assert q_tsv.is_file() and all_tsv.is_file() and clean_tsv.is_file()
+
+    import csv
+    with q_tsv.open("r", encoding="utf-8") as fh:
+        q_rows = list(csv.DictReader(fh, delimiter="\t"))
+    by_rec = {r["recording_id"]: r for r in q_rows}
+    # Only the two corrupted development_train files are quarantined; eval is flagged_non_train (excluded=false)
+    assert set(by_rec.keys()) == {"148-paper/ep4_stored", "148-paper/ep4_compact", "148-paper/ep_eval"}
+    assert by_rec["148-paper/ep4_stored"]["status"] == "quarantined"
+    assert by_rec["148-paper/ep4_stored"]["excluded"] == "true"
+    assert by_rec["148-paper/ep4_compact"]["status"] == "quarantined"
+    assert by_rec["148-paper/ep4_compact"]["excluded"] == "true"
+    assert by_rec["148-paper/ep4_compact"]["points_layout"] == "reconstruct_v1"
+    assert by_rec["148-paper/ep4_compact"]["image_layout"] == "tight_crop_v1"
+    assert float(by_rec["148-paper/ep4_compact"]["in_bounds_frac_med"]) < 0.70
+    assert float(by_rec["148-paper/ep4_compact"]["proj_outside_mask_ign_med"]) > 0.60
+    # Stored and compact corrupted recordings produce identical metrics!
+    assert abs(
+        float(by_rec["148-paper/ep4_stored"]["in_bounds_frac_med"])
+        - float(by_rec["148-paper/ep4_compact"]["in_bounds_frac_med"])
+    ) < 1e-6
+    assert abs(
+        float(by_rec["148-paper/ep4_stored"]["proj_outside_mask_ign_med"])
+        - float(by_rec["148-paper/ep4_compact"]["proj_outside_mask_ign_med"])
+    ) < 1e-6
+    # Benchmark evaluation_fit is NEVER excluded
+    assert by_rec["148-paper/ep_eval"]["status"] == "flagged_non_train"
+    assert by_rec["148-paper/ep_eval"]["excluded"] == "false"
+
+    # Clean manifest excludes ONLY the 2 quarantined development_train rows, keeping clean, robot-occluded, AND eval!
+    with clean_tsv.open("r", encoding="utf-8") as fh:
+        clean_rows = list(csv.DictReader(fh, delimiter="\t"))
+    assert [r["recording_id"] for r in clean_rows] == [
+        "001-rope/ep0",
+        "001-rope/ep1",
+        "lab/ep_occ",
+        "148-paper/ep_eval",
+    ]
