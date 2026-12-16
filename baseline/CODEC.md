@@ -243,3 +243,67 @@ implicit downloads, AlexNet, or synthetic substitutes.
   ordinary export. Only `export_latents.py --true-history` encodes
   `development_reference` into `true_history_diagnostic/` using frozen training
   statistics, and refuses evaluation files.
+
+## 6. Opt-In Fast Data Loading (`--fast-loader`)
+
+By default (`TrainConfig.fast_loader = False`), `train_codec.py` keeps the
+unmodified synchronous loader (`ObjectEpisodeDataset.get_frame`) which reads
+and decodes all available camera views on every update. Passing `--fast-loader`
+enables an opt-in bit-identical data pipeline (`FastEpisodeLoader` and
+`iter_epoch_prepared_steps`) with three complementary optimizations:
+
+1. **Selected-view reading and decoding:** Reads `exposures/available` once on
+   open, skips all image reads and PNG decodes in Phase A (while still logging
+   the true `total_available_views`), and in Phases B/C evaluates the exact
+   `view_draw_seed` draw before reading and decoding only the drawn views (e.g.,
+   4 of 36 cameras, `9x` fewer PNG decodes). Validation continues to decode all
+   available views in parallel across `--decode-workers` threads (default `4`).
+2. **Bounded in-memory cache (`--cache-mb`, default `4096` MiB; `0` disables):**
+   A single thread-safe `ByteBudgetLRU` (shared across training and validation
+   loaders under separate namespaces) enforces a strict
+   `current_bytes <= max_bytes` ceiling while caching compact in-bounds
+   simulator-frame points (`xyz_model` float32 + `rgb_u8` uint8, skipping
+   unused `points/camera` and `points/uv`) and compressed per-view raw
+   PNG/depth payloads (`RawRenderViewPayload`). Measured across every frame of
+   the six 36-camera Deform360 rope recordings (`episode_3`–`episode_9`, 764
+   frames total, mean `127.3` frames), full-recording cache size averages
+   **`1.25 GiB` (`1,284.7 MiB`)** (`1,046.9 MiB` points + `237.9 MiB`
+   compressed PNGs; range `346.4`–`1,985.3 MiB`, max `1.94 GiB` for 175-frame
+   `episode_3`), compared to `85.0 GiB` for uncompressed float32 views.
+   When `--cache-mb` is smaller than one recording, LRU eviction holds the most
+   recent frames/views within budget; if `--cache-mb` is smaller than a single
+   frame's point cloud (`~5–11 MiB`), `ByteBudgetLRU.put` skips oversized point
+   entries without error while still caching smaller PNG views (`~50–203 KiB`),
+   and `--cache-mb 0` disables caching while keeping selected-view decode and
+   prefetch active. Setting `--cache-mb 8192` holds all 6 recordings of S1
+   (`7.53 GiB`), and `--cache-mb 32768` holds ~20 recordings of S3 (`~25.1 GiB`)
+   so network storage (such as GRASP NFS) is read at most once per frame.
+3. **Deterministic background prefetching and thread safety (`--prefetch-steps`,
+   default `2`; `0` disables):** Advances `FramePassSampler` and `step_rng`
+   strictly within the current epoch on the main thread, snapshots each step's
+   exact post-step RNG and sampler state into `StepSpec`, and runs point
+   subsampling, color transform, normalization, and parallel PNG decoding on a
+   background worker while the GPU executes the current update. Mid-epoch and
+   epoch-end checkpoints save the exact post-step RNG and sampler snapshot so a
+   killed run (`SIGKILL`) resumed via `--resume auto` (with `--fast-loader`
+   either ON or OFF) produces the exact same next draws as an uninterrupted
+   baseline run. Both `transform_points_rigid` and `validate_rigid_transform`
+   use explicit float64 arithmetic with zero BLAS/LAPACK calls (avoiding
+   non-reentrant OpenBLAS thread-buffer corruption), and a process-wide
+   `_HDF5_IO_LOCK` serializes all `h5py` calls across threads and readers.
+
+**Equivalence, measured throughput, and projected sprint times (RTX 4090, 4 render views/step):**
+Single-threaded OFF batches match cleared `main` (`1c61640`) bit-for-bit across
+200 updates on `first_clip.h5` and 200 updates across all 6 full recordings;
+ON matches OFF bit-for-bit across 3 independent repeats (200 batches each on
+`first_clip.h5` and 6 full recordings, plus 20-update GPU runs where all draws
+and inputs are bit-identical and loss diffs stay within intrinsic CUDA atomic
+jitter). Every parallel-path component passes 600 concurrent calls across 8
+threads with 0 mismatches. On `episode_3/episode.h5`, mean update time drops
+from `0.932 s` -> `0.146 s` in Phase A (`6.4x`), `1.117 s` -> `0.424 s` in
+Phase B (`2.6x`), and `1.298 s` -> `0.504 s` in Phase C (`2.6x`), reducing
+main-thread data wait from `~770–860 ms/update` to `1.4–8.5 ms/update`.
+Projected wall-clock times (local NVMe baseline vs cached `--fast-loader`):
+- **S1 (6 recordings, 6,000 updates; `7.53 GiB` full cache):** `1.94 h` -> `0.67 h` (`2.91x`)
+- **S3 (20 recordings, 12,000 updates; `~25.1 GiB` full cache):** `3.87 h` -> `1.34 h` (`2.88x`)
+- **S17 (50,000 updates, 10/10/80 ep split; `~25.1 GiB` full cache):** `17.26 h` -> `6.42 h` (`2.69x`)
