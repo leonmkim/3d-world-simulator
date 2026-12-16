@@ -101,6 +101,7 @@ DEFAULT_RENDER_BAND_OUTSIDE_VALID = False
 DEFAULT_FAST_LOADER = False
 DEFAULT_CACHE_MB = 4096.0
 DEFAULT_PREFETCH_STEPS = 2
+DEFAULT_PREFETCH_MAX_MB = 1024.0
 DEFAULT_DECODE_WORKERS = 4
 DEFAULT_MAX_OPEN_READERS = 64
 
@@ -969,6 +970,7 @@ class ObjectEpisodeDataset:
                     include_aux=False,
                     compact_in_bounds=True,
                     need_rgb=False,
+                    verify_digest=True,
                 )
                 rec_id = reader.header.recording_id
             consumed.append((rec_id, int(frame_cloud.frame_index)))
@@ -1230,6 +1232,23 @@ class PreparedStep:
     sampled_view_indices: list[int]
     view_sampling_adaptation: bool
 
+    @property
+    def nbytes(self) -> int:
+        """Approximate resident byte footprint of this prepared step in memory."""
+        total = int(self.frame_points.compact_nbytes)
+        pp = self.prepared_points
+        for arr in (pp.pts1, pp.xyz1_norm, pp.rgb1_signed, pp.xyz2_norm, pp.rgb2_signed):
+            if arr is not None:
+                total += int(arr.nbytes)
+        for v in self.selected_views:
+            total += (
+                int(v.rgb01.nbytes)
+                + int(v.depth_m.nbytes)
+                + int(v.object_mask.nbytes)
+                + int(v.valid_mask.nbytes)
+            )
+        return total
+
 
 def plan_step_spec(
     ep_step: int,
@@ -1412,15 +1431,26 @@ def iter_epoch_prepared_steps(
     color_aug: bool,
     render_views_per_step: int | None,
     prefetch_steps: int = DEFAULT_PREFETCH_STEPS,
+    prefetch_max_mb: float = DEFAULT_PREFETCH_MAX_MB,
     max_consistency_points: int = DEFAULT_MAX_CONSISTENCY_POINTS,
+    prefetch_stats: dict[str, Any] | None = None,
 ) -> Iterator[PreparedStep]:
     """Yield ``PreparedStep`` objects for ``range(ep_start_step, iters)``, optionally prefetched on a background thread.
 
     Main thread deterministically advances ``frame_sampler`` and ``step_rng`` strictly within this epoch
     and snapshots exact post-step states on every ``StepSpec`` so checkpoint resume stays bit-identical.
+    When ``prefetch_max_mb > 0``, the ready queue is memory-bounded: the producer pauses once buffered
+    steps reach the byte budget (always allowing at least 1 step so it never deadlocks on a single
+    frame larger than the budget).
     """
     depth = max(0, int(prefetch_steps))
+    budget_bytes = int(round(max(0.0, float(prefetch_max_mb)) * 1024.0 * 1024.0))
     if depth == 0:
+        if prefetch_stats is not None:
+            prefetch_stats["depth"] = 0
+            prefetch_stats["budget_bytes"] = budget_bytes
+            prefetch_stats["peak_ready_steps"] = 0
+            prefetch_stats["peak_ready_bytes"] = 0
         for ep_step in range(ep_start_step, iters):
             spec = plan_step_spec(ep_step, frame_sampler, step_rng, color_aug=color_aug)
             yield loader.prepare_step(
@@ -1435,40 +1465,115 @@ def iter_epoch_prepared_steps(
             )
         return
 
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wsim_prefetch")
-    pending: deque[Future[PreparedStep]] = deque()
+    cond = threading.Condition()
+    spec_q: deque[StepSpec] = deque()
+    ready_q: deque[tuple[PreparedStep, int]] = deque()
+    ready_bytes = 0
+    peak_ready_steps = 0
+    peak_ready_bytes = 0
+    producer_busy = False
+    done_feeding = False
+    stop = False
+    producer_exc: BaseException | None = None
     next_plan = ep_start_step
 
-    def _enqueue() -> None:
-        nonlocal next_plan
-        spec = plan_step_spec(next_plan, frame_sampler, step_rng, color_aug=color_aug)
-        next_plan += 1
-        pending.append(
-            pool.submit(
-                loader.prepare_step,
-                spec,
-                phase=phase,
-                train=True,
-                pos_mean=pos_mean,
-                pos_std=pos_std,
-                max_points=max_points,
-                max_consistency_points=max_consistency_points,
-                render_views_per_step=render_views_per_step,
-            )
-        )
+    def _refill_specs_locked() -> None:
+        nonlocal next_plan, done_feeding
+        while next_plan < iters and (len(spec_q) + (1 if producer_busy else 0) + len(ready_q)) < depth:
+            spec = plan_step_spec(next_plan, frame_sampler, step_rng, color_aug=color_aug)
+            next_plan += 1
+            spec_q.append(spec)
+        if next_plan >= iters:
+            done_feeding = True
 
+    def _producer() -> None:
+        nonlocal ready_bytes, peak_ready_steps, peak_ready_bytes, producer_busy, producer_exc
+        try:
+            while True:
+                with cond:
+                    while not stop and (
+                        not spec_q
+                        or (budget_bytes > 0 and len(ready_q) >= 1 and ready_bytes >= budget_bytes)
+                    ):
+                        if done_feeding and not spec_q:
+                            return
+                        cond.wait()
+                    if stop:
+                        return
+                    spec = spec_q.popleft()
+                    producer_busy = True
+                step = loader.prepare_step(
+                    spec,
+                    phase=phase,
+                    train=True,
+                    pos_mean=pos_mean,
+                    pos_std=pos_std,
+                    max_points=max_points,
+                    max_consistency_points=max_consistency_points,
+                    render_views_per_step=render_views_per_step,
+                )
+                step_bytes = step.nbytes
+                with cond:
+                    producer_busy = False
+                    if stop:
+                        return
+                    ready_q.append((step, step_bytes))
+                    ready_bytes += step_bytes
+                    if len(ready_q) > peak_ready_steps:
+                        peak_ready_steps = len(ready_q)
+                    if ready_bytes > peak_ready_bytes:
+                        peak_ready_bytes = ready_bytes
+                    cond.notify_all()
+        except BaseException as exc:  # pragma: no cover - surfaced on consumer thread
+            with cond:
+                producer_busy = False
+                producer_exc = exc
+                cond.notify_all()
+
+    worker = threading.Thread(target=_producer, name="wsim_prefetch", daemon=True)
+    if prefetch_stats is not None:
+        prefetch_stats["depth"] = depth
+        prefetch_stats["budget_bytes"] = budget_bytes
+        prefetch_stats["peak_ready_steps"] = 0
+        prefetch_stats["peak_ready_bytes"] = 0
     try:
-        while next_plan < iters and len(pending) < depth:
-            _enqueue()
-        while pending:
-            fut = pending.popleft()
-            if next_plan < iters:
-                _enqueue()
-            yield fut.result()
+        with cond:
+            _refill_specs_locked()
+            cond.notify_all()
+        worker.start()
+        yielded = 0
+        total_steps = max(0, iters - ep_start_step)
+        while yielded < total_steps:
+            with cond:
+                while not ready_q and producer_exc is None:
+                    cond.wait()
+                if ready_q:
+                    step, step_bytes = ready_q.popleft()
+                    ready_bytes -= step_bytes
+                    if prefetch_stats is not None:
+                        prefetch_stats["peak_ready_steps"] = peak_ready_steps
+                        prefetch_stats["peak_ready_bytes"] = peak_ready_bytes
+                    _refill_specs_locked()
+                    cond.notify_all()
+                else:
+                    assert producer_exc is not None
+                    raise producer_exc
+            yielded += 1
+            yield step
     finally:
-        for fut in pending:
-            fut.cancel()
-        pool.shutdown(wait=True, cancel_futures=True)
+        with cond:
+            stop = True
+            spec_q.clear()
+            ready_q.clear()
+            ready_bytes = 0
+            cond.notify_all()
+        if worker.is_alive():
+            worker.join()
+        if prefetch_stats is not None:
+            prefetch_stats["depth"] = depth
+            prefetch_stats["budget_bytes"] = budget_bytes
+            prefetch_stats["peak_ready_steps"] = peak_ready_steps
+            prefetch_stats["peak_ready_bytes"] = peak_ready_bytes
 
 
 def compute_step_loss(
@@ -1870,6 +1975,7 @@ class TrainConfig:
     fast_loader: bool = DEFAULT_FAST_LOADER
     cache_mb: float = DEFAULT_CACHE_MB
     prefetch_steps: int = DEFAULT_PREFETCH_STEPS
+    prefetch_max_mb: float = DEFAULT_PREFETCH_MAX_MB
     decode_workers: int = DEFAULT_DECODE_WORKERS
     max_open_readers: int = DEFAULT_MAX_OPEN_READERS
     phase_plan: str = PHASE_PLAN_DEFAULT
@@ -2700,6 +2806,7 @@ def train_loop(
                         color_aug=train_cfg.color_aug,
                         render_views_per_step=train_cfg.render_views_per_step,
                         prefetch_steps=train_cfg.prefetch_steps,
+                        prefetch_max_mb=train_cfg.prefetch_max_mb,
                     )
                 else:
                     step_iter = None
@@ -3130,7 +3237,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--prefetch-steps",
         type=int,
         default=DEFAULT_PREFETCH_STEPS,
-        help="Background step prefetch depth when --fast-loader is enabled (0 disables background prefetch).",
+        help="Background step prefetch depth when --fast-loader is enabled (0 disables background prefetch; e.g. 8 to absorb isolated bulky frames).",
+    )
+    p.add_argument(
+        "--prefetch-max-mb",
+        type=float,
+        default=DEFAULT_PREFETCH_MAX_MB,
+        help="Maximum resident memory in MiB for the background prefetch queue when --fast-loader is enabled (0 disables byte cap).",
     )
     p.add_argument(
         "--decode-workers",
@@ -3206,6 +3319,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fast_loader=args.fast_loader,
         cache_mb=args.cache_mb,
         prefetch_steps=args.prefetch_steps,
+        prefetch_max_mb=args.prefetch_max_mb,
         decode_workers=args.decode_workers,
         max_open_readers=args.max_open_readers,
     )

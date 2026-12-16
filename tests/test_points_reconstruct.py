@@ -357,3 +357,162 @@ def test_training_batches_identical_old_vs_new_files(tmp_path: Path, decode_work
                     assert np.array_equal(va.depth_m, vb.depth_m)
                     assert np.array_equal(va.object_mask, vb.object_mask)
                     assert np.array_equal(va.valid_mask, vb.valid_mask)
+
+
+def test_m1_compute_norm_params_and_geometry_only_verify_digest(tmp_path: Path) -> None:
+    """Audit M1: geometry-only reads and compute_norm_params_from_paths must verify per-frame digests."""
+    stored_path, recon_path = _write_paired_episodes(tmp_path, n_frames=6)
+
+    # Undamaged geometry-only read returns rgb_u8=None while verifying the digest.
+    with EpisodeReader(recon_path) as rr:
+        cloud = rr.read_frame_points(0, include_aux=False, compact_in_bounds=True, need_rgb=False)
+        assert cloud.rgb_u8 is None
+        assert cloud.n_in_bounds > 0
+
+    mean_s, std_s = compute_norm_params_from_paths([stored_path], n_sample=6, max_pts_per_frame=200, seed=0)
+    mean_r, std_r = compute_norm_params_from_paths([recon_path], n_sample=6, max_pts_per_frame=200, seed=0)
+    assert np.array_equal(mean_s, mean_r)
+    assert np.array_equal(std_s, std_r)
+
+    # Flip one bit in cameras/K without changing file size -> must fail closed on geometry-only & norm stats.
+    orig_size = recon_path.stat().st_size
+    with h5py.File(recon_path, "r+") as f:
+        K = np.asarray(f["cameras/K"][:], dtype=np.float64)
+        bits = K[0, 0, 0].view(np.uint64)
+        K[0, 0, 0] = (bits ^ np.uint64(1 << 40)).view(np.float64)
+        f["cameras/K"][:] = K
+    assert recon_path.stat().st_size == orig_size
+
+    with EpisodeReader(recon_path) as rr:
+        with pytest.raises(ValueError, match="digest mismatch"):
+            rr.read_frame_points(0, include_aux=False, compact_in_bounds=True, need_rgb=False)
+
+    with pytest.raises(ValueError, match="digest mismatch"):
+        compute_norm_params_from_paths([recon_path], n_sample=4, max_pts_per_frame=200, seed=0)
+
+
+def test_deeper_bounded_prefetch_identical_draws_and_memory_cap(tmp_path: Path) -> None:
+    """Deeper prefetch (e.g. 8 steps) and tight byte cap produce bit-identical draws and bound memory."""
+    import time
+
+    _, recon_path = _write_paired_episodes(tmp_path, n_frames=10)
+    mean_r, std_r = compute_norm_params_from_paths([recon_path], n_sample=6, max_pts_per_frame=200, seed=0)
+    phase = phase_schedule(20)
+
+    def _collect(prefetch_steps: int, prefetch_max_mb: float, sleep_s: float = 0.0):
+        stats: dict[str, object] = {}
+        out = []
+        with ObjectEpisodeDataset([recon_path]) as ds:
+            with FastEpisodeLoader(ds, cache_mb=0, decode_workers=4) as ld:
+                for step in iter_epoch_prepared_steps(
+                    ld,
+                    ep_start_step=0,
+                    iters=16,
+                    frame_sampler=FramePassSampler(len(ds), seed=2026),
+                    step_rng=np.random.default_rng(2026),
+                    phase=phase,
+                    pos_mean=mean_r,
+                    pos_std=std_r,
+                    max_points=256,
+                    color_aug=True,
+                    render_views_per_step=2,
+                    prefetch_steps=prefetch_steps,
+                    prefetch_max_mb=prefetch_max_mb,
+                    prefetch_stats=stats,
+                ):
+                    out.append(step)
+                    if sleep_s > 0.0:
+                        time.sleep(sleep_s)
+        return out, stats
+
+    ref_steps, ref_stats = _collect(prefetch_steps=0, prefetch_max_mb=1024.0)
+    deep_steps, deep_stats = _collect(prefetch_steps=8, prefetch_max_mb=1024.0, sleep_s=0.015)
+    # Tight budget smaller than 1 step -> must still make progress (no deadlock) and cap ready queue at 1 step.
+    tight_steps, tight_stats = _collect(prefetch_steps=8, prefetch_max_mb=0.001, sleep_s=0.015)
+
+    assert ref_stats["peak_ready_steps"] == 0
+    assert int(deep_stats["peak_ready_steps"]) >= 2
+    assert int(deep_stats["peak_ready_steps"]) <= 8
+    assert int(tight_stats["peak_ready_steps"]) == 1
+
+    for label, cand in (("deep_8", deep_steps), ("tight_cap", tight_steps)):
+        assert len(cand) == len(ref_steps) == 16, label
+        for a, b in zip(ref_steps, cand):
+            assert a.spec.epoch_step == b.spec.epoch_step
+            assert a.spec.ds_idx == b.spec.ds_idx
+            assert a.spec.sample_seed == b.spec.sample_seed
+            assert a.spec.consistency_seed == b.spec.consistency_seed
+            assert a.spec.view_draw_seed == b.spec.view_draw_seed
+            assert a.spec.post_step_sampler_state == b.spec.post_step_sampler_state
+            assert a.sampled_view_indices == b.sampled_view_indices
+            assert np.array_equal(a.prepared_points.pts1, b.prepared_points.pts1)
+            assert np.array_equal(a.prepared_points.xyz1_norm, b.prepared_points.xyz1_norm)
+            assert np.array_equal(a.prepared_points.rgb1_signed, b.prepared_points.rgb1_signed)
+            assert np.array_equal(a.prepared_points.xyz2_norm, b.prepared_points.xyz2_norm)
+            assert np.array_equal(a.prepared_points.rgb2_signed, b.prepared_points.rgb2_signed)
+            for va, vb in zip(a.selected_views, b.selected_views):
+                assert va.cam_index == vb.cam_index
+                assert np.array_equal(va.rgb01, vb.rgb01)
+                assert np.array_equal(va.depth_m, vb.depth_m)
+                assert np.array_equal(va.object_mask, vb.object_mask)
+                assert np.array_equal(va.valid_mask, vb.valid_mask)
+
+    # Interrupt mid-epoch with prefetch_steps=8 after step 5 (discarding queued steps), then resume
+    # from the snapshotted post-step sampler and RNG states -> resumed steps must match ref_steps[6:].
+    with ObjectEpisodeDataset([recon_path]) as ds:
+        with FastEpisodeLoader(ds, cache_mb=0, decode_workers=4) as ld:
+            it_cut = iter_epoch_prepared_steps(
+                ld,
+                ep_start_step=0,
+                iters=16,
+                frame_sampler=FramePassSampler(len(ds), seed=2026),
+                step_rng=np.random.default_rng(2026),
+                phase=phase,
+                pos_mean=mean_r,
+                pos_std=std_r,
+                max_points=256,
+                color_aug=True,
+                render_views_per_step=2,
+                prefetch_steps=8,
+                prefetch_max_mb=1024.0,
+            )
+            prefix = []
+            try:
+                for _ in range(6):
+                    prefix.append(next(it_cut))
+                    time.sleep(0.01)
+            finally:
+                it_cut.close()
+            saved_sampler_state = prefix[-1].spec.post_step_sampler_state
+            saved_rng_state = prefix[-1].spec.post_step_rng_state
+
+            resumed_sampler = FramePassSampler(len(ds), seed=9999)
+            resumed_sampler.load_state_dict(saved_sampler_state)
+            resumed_rng = np.random.default_rng(9999)
+            resumed_rng.bit_generator.state = saved_rng_state
+            resumed = list(
+                iter_epoch_prepared_steps(
+                    ld,
+                    ep_start_step=6,
+                    iters=16,
+                    frame_sampler=resumed_sampler,
+                    step_rng=resumed_rng,
+                    phase=phase,
+                    pos_mean=mean_r,
+                    pos_std=std_r,
+                    max_points=256,
+                    color_aug=True,
+                    render_views_per_step=2,
+                    prefetch_steps=8,
+                    prefetch_max_mb=1024.0,
+                )
+            )
+    assert len(resumed) == 10
+    for a, b in zip(ref_steps[6:], resumed):
+        assert a.spec.epoch_step == b.spec.epoch_step
+        assert a.spec.ds_idx == b.spec.ds_idx
+        assert a.spec.sample_seed == b.spec.sample_seed
+        assert a.spec.view_draw_seed == b.spec.view_draw_seed
+        assert a.sampled_view_indices == b.sampled_view_indices
+        assert np.array_equal(a.prepared_points.pts1, b.prepared_points.pts1)
+        assert np.array_equal(a.prepared_points.rgb1_signed, b.prepared_points.rgb1_signed)

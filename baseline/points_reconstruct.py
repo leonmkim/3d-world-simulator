@@ -597,8 +597,10 @@ def reconstruct_frame_points_from_h5(
     """Read compressed view PNGs under ``io_lock``, reconstruct points in parallel, and verify digest.
 
     Computes only what the caller needs when safe:
-    - When ``need_rgb=False`` (e.g., position statistics), skips reading/decoding ``rgb_png``
-      and skips digest check (which includes RGB bytes when ``color_available=True``).
+    - When ``verify_digest=True`` (default), ALWAYS verifies ``points/frame_sha256`` (including
+      RGB bytes on colored files) even when ``need_rgb=False`` so a damaged compact file can
+      never silently corrupt geometry-only passes such as normalization statistics. When
+      ``need_rgb=False``, RGB arrays are hashed per view and not concatenated/returned.
     - When ``include_aux=False`` and ``verify_digest=False``, skips ``uv`` and ``camera`` allocation.
     - When ``verify_digest=True`` and ``include_aux=False``, hashes per-view ``uv`` and ``camera``
       chunks directly without allocating concatenated ``uv`` or ``camera`` arrays.
@@ -607,8 +609,9 @@ def reconstruct_frame_points_from_h5(
         ``(xyz_world [N,3], rgb_u8 [N,3]|None, cam_idx [N]|None, uv [N,2]|None, n_total_meta, n_oob_meta)``.
     """
     n_cams = len(lift_params)
-    want_rgb = bool(color_available and need_rgb)
-    do_verify = bool(verify_digest and (want_rgb or not color_available))
+    return_rgb = bool(color_available and need_rgb)
+    do_verify = bool(verify_digest)
+    decode_rgb = bool(color_available and (return_rgb or do_verify))
     need_uv_cam = bool(include_aux or do_verify)
     use_tight = image_layout == IMAGE_LAYOUT_TIGHT_CROP_V1
 
@@ -631,7 +634,7 @@ def reconstruct_frame_points_from_h5(
         g_img = h5_file["images"]
         ds_depth = g_img["depth_png"]
         ds_obj = g_img["object_png"]
-        ds_rgb = g_img["rgb_png"] if want_rgb else None
+        ds_rgb = g_img["rgb_png"] if decode_rgb else None
         tight_row = np.asarray(g_img["tight_crop_xyxy"][slot], dtype=np.int32) if use_tight else None
 
         for v in range(n_cams):
@@ -657,7 +660,7 @@ def reconstruct_frame_points_from_h5(
             m_png = np.asarray(ds_obj[slot, v], dtype=np.uint8)
             r_png = np.asarray(ds_rgb[slot, v], dtype=np.uint8) if ds_rgb is not None else None
             tasks.append(
-                (v, d_png, m_png, r_png, sub_hw, offset_xy, lift_params[v], float(depth_unit_m), want_rgb, need_uv_cam)
+                (v, d_png, m_png, r_png, sub_hw, offset_xy, lift_params[v], float(depth_unit_m), decode_rgb, need_uv_cam)
             )
 
     if decode_pool is not None and len(tasks) > 1:
@@ -678,7 +681,7 @@ def reconstruct_frame_points_from_h5(
             assert uv_v is not None and cam_v is not None
             uv_parts.append(uv_v)
             cam_parts.append(cam_v)
-        if want_rgb:
+        if decode_rgb:
             assert rgb_v is not None
             rgb_parts.append(rgb_v)
 
@@ -693,7 +696,7 @@ def reconstruct_frame_points_from_h5(
             xyz_parts,
             uv_parts,
             cam_parts,
-            rgb_parts if want_rgb else None,
+            rgb_parts if color_available else None,
         )
         expected_digest = reconstruct_meta.frame_sha256[slot]
         if actual_digest != expected_digest:
@@ -704,12 +707,12 @@ def reconstruct_frame_points_from_h5(
 
     if n_reconstructed == 0:
         xyz_world = np.zeros((0, 3), dtype=np.float32)
-        rgb_u8 = np.zeros((0, 3), dtype=np.uint8) if want_rgb else None
+        rgb_u8 = np.zeros((0, 3), dtype=np.uint8) if return_rgb else None
         cam_idx = np.zeros((0,), dtype=np.uint8) if include_aux else None
         uv = np.zeros((0, 2), dtype=np.int32) if include_aux else None
     else:
         xyz_world = np.concatenate(xyz_parts, axis=0)
-        rgb_u8 = np.concatenate(rgb_parts, axis=0) if want_rgb else None
+        rgb_u8 = np.concatenate(rgb_parts, axis=0) if return_rgb else None
         cam_idx = np.concatenate(cam_parts, axis=0) if include_aux else None
         uv = np.concatenate(uv_parts, axis=0) if include_aux else None
 
