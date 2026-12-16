@@ -1,0 +1,245 @@
+# Object-Only Autoencoder and Latent Export
+
+This document describes the object-only hybrid particle-voxel autoencoder,
+training objective, monitoring/restart contract, and latent exporter in
+`baseline/` under Contract Updates 1, 3, 4, 6, and 7. It explicitly
+distinguishes the released executable code (`e17a08a20`), the unpublished
+Deform360 description in the paper (Table 3 and Appendix B of
+`iclr2027_conference.tex`), and every remaining difference in our object-only
+adaptation.
+
+## 1. Builder and Spatial Hierarchy
+
+The released repository does not include a Deform360 autoencoder builder or
+checkpoint. Our adaptation uses the released executable builder (`models/build.py`
+and `models/particle_vae.py`) as the primary two-level model and supports a
+separate three-level diagnostic decoder to test finer spatial resolution on the
+same `32 x 32 x 32` latent bottleneck. Neither claims to reproduce the
+unpublished paper Table 3 widths or two-stage refinement head.
+
+| Component | Released executable (`make_vae` / `scripts/train_vae.py`) | Paper Deform360 description (Table 3) | Object-only adaptation (`baseline/codec.py`) |
+|---|---|---|---|
+| Bottleneck latent grid `(X, Y, Z)` | Task-dependent (e.g., `64x32x64` cloth) | `32 x 32 x 32` | `32 x 32 x 32` (default) |
+| Workspace extent `(X, Y, Z)` | Task-dependent (`tasks.py`) | `0.515 x 0.525 x 0.380` m | Supplied by episode/settings; Deform360 `BOUNDS`: `[-0.025, 0.490] x [-0.415, 0.110] x [-0.100, 0.280]` m |
+| Input features | 6 (`xyz` normalized + signed RGB) | 6 (`xyz` + RGB) | 6 (`xyz` normalized + signed RGB; zero RGB channels when geometry-only) |
+| Sparse encoder channels | `(16, 32, 64)`, residual + feat skip + RGB branch | `(8, 16, 32, 64)` | `(16, 32, 64)` (exact `make_vae` encoder) |
+| Latent channels and normalization | `8`, four-plus-four L2 normalization (`latent_split=4`) | `8`, no KL regularization | `8`, four-plus-four L2 normalization (`normalize_latent`) |
+| Decoder channels | `(128, 64)` (2 levels, `up_scales=[1, 2]`, `finest=1`) | `(320, 160, 80)` (3 levels) | Primary: `(128, 64)` (`64^3`, `finest=1`); Diagnostic: `(128, 64, 64)` (`128^3`, `finest=2`) |
+| Deform360 finest cell edges `(X, Y, Z)` | N/A | `4.02 x 4.10 x 2.97` mm (`128^3`) | Two-level (`64^3`): `8.05 x 8.20 x 5.94` mm; Three-level (`128^3`): `4.02 x 4.10 x 2.97` mm |
+| Gaussian head | `BigHeadRoundShim(64, K=16, hidden=1024, shape="aniso")` | Hidden `64`, 2 refinement stages, degree-1 spherical harmonics | `BigHeadRoundShim(64, K=16, hidden=1024, shape="aniso")`, direct RGB only (`sh1=False`), single refinement |
+| Feature hook for Gaussian head | `decoder.up_finest` hook (pre-`final_z_mix`, `train_vae.py:377`) | Unspecified | `decoder.up_finest` hook (pre-`final_z_mix`, matching `train_vae.py:377` and `world_model.py:102`) |
+| Precision | Full precision (`float32`) for autoencoder & head; released `lpips_masked_loss` runs VGG under `bfloat16` autocast on CUDA (`PERCEP_AUTOCAST=True`) | Unspecified | Full precision (`float32`) for autoencoder & head (no autocast); calls released `lpips_masked_loss` unchanged (VGG autocast to `bfloat16` on CUDA, scalar cast back to `float32`) |
+
+### Important upstream notes
+
+- `_ParticleDecoder` in `models/particle_vae.py` defines `FINEST_ALIAS = 2` and
+  copies level-1 keys (`scene_occ_1`, `rgb_1`, ...) to `*_2` when `finest == 1`.
+  Presence of `scene_occ_2` in the two-level model does **not** establish a third
+  decoder level. `ObjectCodec` verifies true spatial hierarchy through
+  `vae.grid_shapes` and `vae.decoder.finest` (`1` for two-level `64^3`, `2` for
+  three-level `128^3`).
+- `BigHeadRoundShim.forward` returns `(r, r)` (the same dictionary twice). Our
+  trainer and decoder treat this as a single refinement stage and evaluate
+  particle and rendering losses once.
+- The three-level `(128, 64, 64)` diagnostic variant changes decoder capacity,
+  occupancy supervision depth, and the physical extent of `3 x 3 x 3` local
+  Chamfer neighborhoods in addition to halving finest cell edges; it evaluates
+  that decoder variant rather than isolating voxel size alone.
+
+## 2. Coordinates, Input Sampling, and Normalization
+
+- **Single frame transform:** `baseline/episode.py` reads `wsim_episode_v1`
+  files using `h5py` directly and maps native world points and cameras into
+  simulator coordinates once using `model_T_world` (`xyz_model = xyz_world @ R^T + t`,
+  `camera_T_model = camera_T_world @ inv(model_T_world)`). Spatial tensors use
+  `(z, y, x)` indexing; metric vectors use `(x, y, z)`.
+- **Bounds filtering before sampling:** Points outside
+  `[workspace_min_m, workspace_max_m]` are counted per frame and filtered out
+  before sampling and voxelization so out-of-range points never clamp onto
+  boundary voxels. Complete clouds remain retained on `FramePointCloud` and in
+  independent scoring references.
+- **Training-only position statistics:** `ObjectEpisodeDataset.compute_norm_params`
+  follows `AlohaPackedPCDataset.compute_norm_params` (`datasets/aloha_packed.py:107-118`):
+  fixed generator seed `0`, up to `200` training frames, up to `4,000` in-bounds
+  points per frame, `pos_std = std + 1e-6`, computed strictly on admitted
+  training observations (`development_reference` and `forecast_seed` rejected
+  before array reads). `model.encode(xyz_norm, rgb_signed, pos_mean=pos_mean, pos_std=pos_std)`
+  recovers metric positions inside the encoder so voxelization occurs at true
+  metric coordinates.
+- **Point sampling and recorded draws:** Training and export sample up to
+  `50,000` unpadded in-bounds points without replacement (preserving all points
+  when fewer than `50,000` exist). Consistency regularization draws a fresh
+  permutation of half that sampled count (up to `25,000` points). Every step
+  fixes and records `sample_seed`, `consistency_seed`, `view_draw_seed`,
+  `seed_choice_seed`, and `noise_std`.
+- **Byte color conversion:** Unsigned 8-bit RGB arrays are converted to
+  `float32` before computing `2.0 * rgb / 255.0 - 1.0`.
+- **Geometry-only inputs:** When `color_available=False` (`points/rgb` and
+  `images/rgb_png` absent), no fake RGB images or targets are synthesized.
+  The 6-channel encoder receives zero-filled color channels, voxel RGB weight
+  and Chamfer RGB weight are set to `0.0`, and RGB/SSIM/LPIPS render losses are
+  skipped while occupancy, geometry Chamfer, and valid depth losses remain
+  active.
+- **Empty support:** Frames with zero in-bounds points are preserved without
+  crashing; the encoder emits a zero latent with `empty_support=True`, and
+  consistency uses the whole-grid fallback.
+
+## 3. Supervision Targets, Head Seeding, and Loss Terms
+
+All supervision uses `scene_occ_{i}` alone for objects and reuses the upstream
+helpers in `models/losses.py`, `models/seed_upsample.py`, and
+`models/gsplat_render_loss.py`:
+
+1. **Occupancy and voxel color (`compute_occupancy_loss`):**
+   - Binary cross-entropy with logits at every decoder level against
+     `compute_occupancy_targets(xyz_model, bmin, bmax, grid_shapes)` with
+     positive-class weight clamped at `20`.
+   - Mean absolute color error on occupied finest cells against
+     `compute_rgb_target` (plus the upstream `0.1x` empty-cell regularizer),
+     weighted by `1.0` when color is available and `0.0` when geometry-only.
+2. **Subsampling consistency (`100.0 * MSE`):**
+   - Mean squared error between normalized latent means of the primary sample
+     (`<= 50,000`) and half-sized consistency sample (`<= 25,000`) restricted to
+     occupied bottleneck cells from `encoder._compute_bottleneck_occ_mask`, with
+     whole-grid `F.mse_loss` fallback when the bottleneck mask is empty.
+3. **Head seeding and empty-head handling (Update 3, `scripts/train_vae.py:249-264`, M1):**
+   - During **training** (`train=True`), 50% of updates (`gt_seed_prob=0.5`,
+     seeded via `seed_choice_seed`) take the **deduplicated union** of observed
+     ground-truth finest occupancy and detached predicted finest occupancy
+     (`(occ_logits[-1].detach() > 0.0) | (occ_targets[-1] > 0.5)`, matching the
+     union footprint of `models/class_seeds.py`), and 50% take detached
+     predicted finest occupancy only (`occ_logits[-1].detach() > 0.0`). Both
+     branches apply the released training cap of `100,000` seeds
+     (`DEFAULT_MAX_SEEDS`) after deduplication.
+   - During **validation and inference** (`train=False`), seeds come strictly
+     from predicted `scene_occ > 0` only, and inference (`decode_raw` /
+     `decode_object`) is **uncapped** by default (`max_seeds=None`), matching
+     `WorldModel.decode`.
+   - When zero seeds are selected (`n_seeds == 0`, recorded as
+     `empty_head=True`), the Gaussian head, local Chamfer, and rendering losses
+     are skipped cleanly (`0.0`); in Phase B (frozen autoencoder), the step is
+     logged with `stepped=False` without crashing.
+4. **Local particle Chamfer (`local_chamfer_loss`, single refinement):**
+   - Evaluated once on valid `3 x 3 x 3` finest-voxel neighborhoods with the
+     released forward and backward unsquared Euclidean distances (`bwd_weight=1.0`)
+     and nearest-assignment color L1 error at weight `0.1` (`0.0` when
+     geometry-only). Distinct from the benchmark one-way L1 coordinate distance.
+   - Weighted by `1.0` in Phase B (frozen autoencoder) and `0.3` in Phase C
+     (joint training).
+5. **Antialiased rendering and depth (`render_round_loss`, `render_depth_loss`):**
+   - Uses fixed workspace crops `images/crop_xyxy` and shifted intrinsics
+     (`K_crop[0,2] = K[0,2] - x0`, `K_crop[1,2] = K[1,2] - y0`), black
+     object-only background (`bg=None`), and `gsplat`
+     `rasterize_mode="antialiased"` with `0.05 m` / `10.0 m` near/far planes.
+   - **Object pixel weighting (Update 3):** Retains the released full-recipe
+     object weighting in `render_round_loss`: `obj_alpha=9.0`, `obj_band_px=10`,
+     `band_outside_valid=False` (weighting object pixels plus a 10-pixel halo
+     `10x` over empty visible crop background in L1 and SSIM).
+   - **View selection:** Defaults to all calibrated views per update
+     (`--render-views-per-step None`). Setting `--render-views-per-step 4` on
+     32- or 36-camera Deform360 recordings uniformly draws 4 views per update
+     with recorded `view_draw_seed`, `sampled_view_indices`, and
+     `view_sampling_adaptation=True` (explicitly labeled as a throughput
+     adaptation). Validation always evaluates all views.
+   - Qualified full-resolution exclusion masks (`images/ignore_png`) are sliced
+     to the crop; the object mask takes precedence over exclusions.
+   - Signed head colors `r["rgb"]` in `[-1, 1]` are passed directly to
+     `render_round_loss` and `render_depth_loss`, which convert to `[0, 1]`
+     internally once.
+   - Rendering objective:
+     `4.0 * (L_RGB + 0.5 * L_SSIM + 1.0 * L_LPIPS) + 2.0 * L_depth`
+     where `L_RGB` is object-weighted masked L1, `L_SSIM = (1 - SSIM) / 2`,
+     `L_depth` applies `gt_minpool=1` over valid positive depth and re-masks
+     qualified exclusions after pooling (`pool_valid_depth`) so excluded depth
+     pixels remain strictly excluded before `render_depth_loss(..., min_alpha=0.05)`
+     (decoded from 16-bit millimeter `images/depth_png` with `depth_unit_m=0.001`
+     per Contract Update 1, or legacy `images/depth_m`), and `L_LPIPS` uses real
+     VGG16 perceptual similarity through the released `lpips_masked_loss`
+     helper (which runs VGG in `bfloat16` autocast on CUDA via
+     `PERCEP_AUTOCAST=True` and returns a `float32` scalar, distinct from the
+     AlexNet benchmark metric). We follow the executable depth weight `2.0`
+     (`scripts/train_vae.py`) rather than the paper's printed `1.0`.
+
+### Verified local VGG16 perceptual weights (Contract Update 4)
+
+`baseline/train_codec.py` loads real VGG16 + LPIPS strictly offline via
+`load_local_vgg_lpips`, verifying that `vgg16-397923af.pth` has SHA-256 prefix
+`397923af` (`397923af8e79cdbb6a7127f12361acd7a2f83e06b05044ddf496e83de57a5bf0`),
+loading all 26 convolutional tensors with `weights_only=True` alongside
+`lpips`'s bundled `v0.1/vgg.pth` linear calibration weights, and refusing
+implicit downloads, AlexNet, or synthetic substitutes.
+
+| Site | `TORCH_HOME` path (contains `hub/checkpoints/vgg16-397923af.pth`) |
+|---|---|
+| `labcomputer` | `/mnt/extra-ssd/magna/world_simulator_baseline_20261215/environment/torch_home` (verified on disk) |
+| `pbody` | `/mnt/data0/leonmkim/belt_perception_runs/world_simulator_baseline_20261215/environment/torch_home` |
+| GRASP / PARCC | Staged alongside the site environment (Tasks 18, 19); pass `TORCH_HOME` or `--vgg-weights` |
+
+## 4. Exhaustive List of Remaining Differences vs. Released Code and Paper
+
+| Area | Released `scripts/train_vae.py` (ALOHA) | Paper Table 3 (Deform360) | Object-Only Adaptation (`baseline/`) |
+|---|---|---|---|
+| Input point cap & padding | `673,000` points, oversampled with replacement when shorter | `50,000` points | Up to `50,000` unpadded in-bounds object points (`sample_point_indices`) |
+| Latent export point cap | All points (`n_points=None`) | Unspecified | Up to `50,000` unpadded in-bounds points, 1 clean export (`M=1`) by default |
+| Occupancy classes & tactile | 3 classes (`scene`, `robot`, `object`) + tactile heads & loss | Object-only, tactile disabled | Scene occupancy alone (`scene_occ_{i}`); no robot/tactile heads or `class_masks` dilation |
+| Extra voxel/Chamfer/gripper weights | Object `9x` and gripper `19x`/`20x` in voxel & Chamfer + gripper LPIPS crops | None stated | Omitted in voxel & Chamfer; retained `obj_alpha=9.0, obj_band_px=10` in `render_round_loss` |
+| Background & depth carving | Learned `BackgroundGaussians` + `free_space_violators` carving + wrist cam holdout | Object-only | Omitted (`bg=None`, no carving, no wrist holdout) |
+| Views per render step | All available non-held views | All surround views | Default all views; optional `--render-views-per-step 4` labeled speed adaptation |
+| Encoder / decoder widths & head | Enc `(16,32,64)`, Dec `(128,64)`, `BigHead` hidden `1024`, 1 stage, `sh1=False` | Enc `(8,16,32,64)`, Dec `(320,160,80)`, hidden `64`, 2 stages, `sh1=True` | Exact released encoder + `BigHead`; Dec `(128,64)` (`64^3`) or diagnostic `(128,64,64)` (`128^3`) |
+| Latent noise & depth weight | `U(0, 0.03)` training noise, depth weight `2.0` | Fixed `0.1` noise, depth weight `1.0` | Executable `U(0, 0.03)` training noise (`0` in val/export), depth weight `2.0` |
+| Display post-processing | `gripper_hue_shift`, table cuts/feathering, `_isolated`, white composite, exposure gamma | None stated | Omitted from inference (`decode_object`); `_isolated` kept solely as development diagnostic |
+| Checkpoint & monitoring | Rolling `latest.pth` with NumPy arrays (`weights_only=False`), epoch stdout only | Unspecified | `weights_only=True` checkpoints (`last_valid.pth`, `latest.pth`, `best.pth`, `model_<ep>.pth`), pre-step finite checks, full RNG resume, `curve.tsv` with `update_time_s` |
+
+## 5. Schedule, Monitoring, Restart, and Inference Contracts
+
+- **Color variants (`M >= 1`):** `ColorTransform` applies a deterministic,
+  zero-preserving gain/saturation/gamma transform shared across both consistency
+  subsamples and all color targets. In latent export, variant `0` is always
+  unaugmented and variants `1..M-1` are temporally consistent across an episode.
+- **Three-phase schedule:** Epochs `0..phase_a-1` (`phase_a=10`): voxel only;
+  `phase_a..phase_a+phase_b-1` (`phase_b=10`): autoencoder frozen (`requires_grad=False`,
+  `.eval()`), head & render active (`particle_weight=1.0`); `>= phase_a+phase_b`:
+  joint training (`particle_weight=0.3`). Batch size `1`, AdamW (`lr=2e-4`,
+  `min_lr=1e-5`, `weight_decay=1e-4`, 2-epoch warmup + cosine epoch scheduler,
+  gradient clip `10.0`).
+- **Pre-step finite checks, `last_valid.pth`, frame-pass sampling, subset TSV, and `curve.tsv` (Updates 6, 9, 10):**
+  - `FramePassSampler` draws admitted frames without replacement across all
+    training frames and reshuffles on wrap using a deterministic permutation
+    seeded by `(seed, pass_index)`. Its state (`pass_index`, `cursor`) is stored
+    in `rng_state["frame_sampler"]` (`weights_only=True` safe) so resumed runs
+    continue the exact same frame order.
+  - `--train-frames-tsv <path>` accepts a TSV (`recording_id`, `frame`)
+    restricting both training and position statistics (`compute_norm_params`)
+    strictly to listed absolute frames so frames outside the list are never
+    read. Without it, all admitted frames of `--train-episodes` are used. The
+    trainer writes `training_frames.tsv` and `norm_frames.tsv` and logs
+    `recording_id`, `frame_index`, `pass_index`, and `pass_pos` per update in
+    `curve.tsv`.
+  - Every run allocates a monotonic `attempt_id` (`attempt_0001`, `attempt_0002`,
+    ... recorded in `attempts.jsonl`, `curve.tsv`, `updates.jsonl`, and
+    `metrics.jsonl`) so any replayed `global_step` after preemption between
+    periodic saves is unambiguously marked.
+  - At epoch end, `save_epoch_checkpoints` settles `val_loss < best_val_loss`
+    **before** writing `last_valid.pth`, `latest.pth`, `best.pth`, and
+    `model_<epoch>.pth` so resuming from `last_valid.pth` never loses the
+    updated `best_val_loss` or overwrites a better `best.pth`.
+  - Before every `optimizer.step()`, `check_step_finite` verifies finite loss,
+    finite scalar components, finite parameter gradients, and finite clipped
+    gradient norm. Non-finite steps never step the optimizer, never overwrite
+    `last_valid.pth`, and stop fail-closed once `max_nonfinite_steps` (default `1`)
+    is reached. Every update appends one row to `curve.tsv` including all loss
+    terms, `grad_norm`, `loss_finite`, `grad_finite`, `stepped`, `empty_head`,
+    `used_gt_seeds`, `sample_seed`, `consistency_seed`, `view_draw_seed`,
+    `noise_std`, and `update_time_s`. Checkpoints store Python, PyTorch CPU/CUDA,
+    NumPy `step_rng`, and `FramePassSampler` states as `weights_only=True`-compatible
+    primitives so `--resume auto` continues deterministically from `last_valid.pth`.
+- **Inference decode & counts (Update 7):** `decode_object` validates raw
+  finiteness and positive scales before applying `scale.max() <= 0.02` m
+  (inclusive) and `opacity > 0.003` (strict) once, converting signed color once
+  via `(rgb.clamp(-1, 1) + 1) * 0.5`, and logging `raw_count`, `kept_count`,
+  and `active_count` (`opacity >= 1/255`) separately.
+- **Role gates & latent HDF5 schema (Section 4.7):** `EpisodeReader` rejects
+  `development_reference` before array reads in training, normalization, and
+  ordinary export. Only `export_latents.py --true-history` encodes
+  `development_reference` into `true_history_diagnostic/` using frozen training
+  statistics, and refuses evaluation files.
