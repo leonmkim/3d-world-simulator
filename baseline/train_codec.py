@@ -1,20 +1,31 @@
 """Object-only autoencoder trainer, resumable checkpointing, and frozen diagnostic checks.
 
 Follows the executable recipe in ``scripts/train_vae.py`` adapted to object-only
-``wsim_episode_v1`` files:
+``wsim_episode_v1`` files under Contract Updates 1, 3, 4, and 6:
 - Scene occupancy alone (no robot-class, tactile, scan background, wrist holdout,
   gripper weighting, or full-scene free-space carving).
-- Three-phase schedule: 10 voxel epochs, 10 frozen-VAE epochs with particle
-  weight 1.0, then joint training with particle weight 0.3.
-- Render objective: ``4 * (L_RGB + 0.5 * L_SSIM + L_LPIPS) + 2 * L_depth``.
-- Local-only perceptual weights (never implicitly downloads weights).
-- Atomic resumable checkpoints and per-update wall-clock timing for preemptible
-  cluster queues.
+- Three-phase schedule: 10 voxel epochs, 10 frozen-autoencoder epochs with
+  particle weight 1.0, then joint training with particle weight 0.3.
+- Render objective: ``4 * (L_RGB + 0.5 * L_SSIM + L_LPIPS) + 2 * L_depth``,
+  retaining the released full-recipe object weighting in ``render_round_loss``
+  (``obj_alpha=9.0``, ``obj_band_px=10``, ``band_outside_valid=False``).
+- Head seeding follows ``scripts/train_vae.py`` lines 249-264: 50% ground-truth
+  finest occupancy and 50% detached predicted finest occupancy during training
+  (capped at 100,000 seeds), predicted occupancy only during validation and
+  inference, with clean empty-head handling.
+- Full-precision observation training, gradient clipping at 10, released epoch
+  cosine scheduler, and ``up_finest`` feature hook.
+- Verified local VGG16 perceptual weights only (never substitutes AlexNet or a
+  synthetic loss and never downloads implicitly).
+- Pre-step finite loss and gradient checks, preserved ``last_valid.pth``
+  checkpoint, full RNG state restoration, and ``curve.tsv`` logging with
+  wall-clock time per update for preemptible cluster queues.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -44,7 +55,6 @@ from baseline.codec import (
 )
 from baseline.episode import (
     TRAINING_ROLES,
-    EpisodeAccessError,
     EpisodeReader,
     FramePointCloud,
     RenderView,
@@ -59,6 +69,7 @@ from models.losses import (
 from models.seed_upsample import local_chamfer_loss
 
 VGG16_CHECKPOINT_FILENAME = "vgg16-397923af.pth"
+VGG16_SHA256_PREFIX = "397923af"
 
 DEFAULT_PHASE_A = 10
 DEFAULT_PHASE_B = 10
@@ -76,6 +87,43 @@ DEFAULT_RENDER_RGB_WEIGHT = 4.0
 DEFAULT_RENDER_SSIM_WEIGHT = 0.5
 DEFAULT_RENDER_LPIPS_WEIGHT = 1.0
 DEFAULT_RENDER_DEPTH_WEIGHT = 2.0
+DEFAULT_RENDER_OBJ_ALPHA = 9.0
+DEFAULT_RENDER_OBJ_BAND_PX = 10
+DEFAULT_RENDER_BAND_OUTSIDE_VALID = False
+
+CURVE_COLUMNS = (
+    "global_step",
+    "epoch",
+    "epoch_step",
+    "phase",
+    "lr",
+    "total",
+    "occ_bce_sum",
+    "occ_rgb",
+    "consistency_weighted",
+    "chamfer_weighted",
+    "render_l1",
+    "render_dssim",
+    "render_lpips",
+    "render_rgb_weighted",
+    "render_depth",
+    "render_depth_weighted",
+    "grad_norm",
+    "loss_finite",
+    "grad_finite",
+    "stepped",
+    "empty_head",
+    "used_gt_seeds",
+    "n_seeds",
+    "n_render_views",
+    "n_depth_views",
+    "view_sampling_adaptation",
+    "noise_std",
+    "sample_seed",
+    "consistency_seed",
+    "view_draw_seed",
+    "update_time_s",
+)
 
 
 @dataclass(frozen=True)
@@ -153,20 +201,12 @@ def lr_multiplier(
     return float((min_lr + (lr - min_lr) * cos) / lr)
 
 
-class SyntheticPerceptualLoss(nn.Module):
-    """Labeled synthetic perceptual loss used ONLY when local VGG16 weights are unavailable.
-
-    Matches the ``lpips.LPIPS`` input/output contract (inputs in ``[-1, 1]`` of
-    shape ``[B, 3, H, W]``, output ``[B, 1, 1, 1]``) so render-loss wiring and
-    gradient flow can be tested without any implicit weight download.
-    """
-
-    is_synthetic: bool = True
-    label: str = "synthetic_perceptual_wiring_only"
-
-    def forward(self, img0: torch.Tensor, img1: torch.Tensor) -> torch.Tensor:
-        diff = (img0.float() - img1.float()).abs()
-        return diff.mean(dim=(1, 2, 3), keepdim=True)
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def find_local_vgg16_weights(explicit_path: str | Path | None = None) -> Path | None:
@@ -189,19 +229,29 @@ def load_local_vgg_lpips(
     device: str | torch.device = "cuda",
     *,
     vgg_weights_path: str | Path | None = None,
-) -> nn.Module:
-    """Load VGG LPIPS strictly from verified local weights (never downloads)."""
+    verify_sha256: bool = True,
+) -> tuple[nn.Module, dict[str, Any]]:
+    """Load real VGG16 LPIPS strictly offline from verified local weights.
+
+    Never downloads weights and never substitutes AlexNet or a synthetic loss.
+    """
     weights_file = find_local_vgg16_weights(vgg_weights_path)
     if weights_file is None:
         raise FileNotFoundError(
-            f"Verified local VGG16 backbone weights ({VGG16_CHECKPOINT_FILENAME}) were not found; "
-            "implicit downloads are forbidden. Supply --vgg-weights or use synthetic wiring check."
+            f"Verified local VGG16 backbone weights ({VGG16_CHECKPOINT_FILENAME}) were not found "
+            "(check TORCH_HOME or pass --vgg-weights). Implicit downloads and synthetic substitutes are forbidden."
         )
-    # pnet_rand=True prevents torchvision from calling download_url_to_file;
+    digest = _sha256_file(weights_file) if verify_sha256 else None
+    if digest is not None and not digest.startswith(VGG16_SHA256_PREFIX):
+        raise ValueError(
+            f"VGG16 weights checksum mismatch at {weights_file}: got sha256={digest}, "
+            f"expected prefix {VGG16_SHA256_PREFIX!r}."
+        )
+
+    # pnet_rand=True prevents torchvision from attempting any network download;
     # pretrained=True loads lpips's local bundled v0.1/vgg.pth linear calibration weights.
     fn = lpips.LPIPS(net="vgg", pretrained=True, pnet_rand=True, verbose=False)
     state = torch.load(weights_file, map_location="cpu", weights_only=True)
-    # Map torchvision VGG16 features.* keys into lpips's slice1..slice5 modules.
     slice_ranges = [
         (fn.net.slice1, 0, 4),
         (fn.net.slice2, 4, 9),
@@ -209,6 +259,7 @@ def load_local_vgg_lpips(
         (fn.net.slice4, 16, 23),
         (fn.net.slice5, 23, 30),
     ]
+    loaded_tensors = 0
     for sl, start, end in slice_ranges:
         for idx in range(start, end):
             mod = sl._modules.get(str(idx))
@@ -218,32 +269,33 @@ def load_local_vgg_lpips(
             b_key = f"features.{idx}.bias"
             if w_key in state:
                 mod.weight.data.copy_(state[w_key])
+                loaded_tensors += 1
             if b_key in state:
                 mod.bias.data.copy_(state[b_key])
+                loaded_tensors += 1
+    if loaded_tensors != 26:
+        raise RuntimeError(f"Expected 26 VGG16 conv weight/bias tensors loaded, got {loaded_tensors}.")
+
+    lpips_lin_params = sum(p.numel() for lin in fn.lins for p in lin.parameters())
+    vgg_backbone_params = sum(p.numel() for p in fn.net.parameters())
+    if lpips_lin_params == 0 or vgg_backbone_params == 0:
+        raise RuntimeError("Loaded VGG LPIPS model has zero parameters.")
+    for name, p in fn.named_parameters():
+        if not bool(torch.isfinite(p).all()):
+            raise RuntimeError(f"Non-finite weight in loaded VGG LPIPS parameter {name!r}.")
+
     fn = fn.to(device).eval()
     fn.requires_grad_(False)
     fn.to(memory_format=torch.channels_last)
-    fn.is_synthetic = False
-    fn.label = f"local_vgg_lpips:{weights_file}"
-    return fn
-
-
-def resolve_lpips(
-    device: str | torch.device,
-    *,
-    vgg_weights_path: str | Path | None = None,
-    allow_synthetic: bool = False,
-) -> tuple[nn.Module, str]:
-    """Return ``(lpips_module, label)`` using verified local VGG weights or explicit synthetic fallback."""
-    try:
-        fn = load_local_vgg_lpips(device, vgg_weights_path=vgg_weights_path)
-        return fn, str(fn.label)
-    except FileNotFoundError:
-        if not allow_synthetic:
-            raise
-        fn = SyntheticPerceptualLoss().to(device).eval()
-        fn.requires_grad_(False)
-        return fn, fn.label
+    info = {
+        "label": f"local_vgg_lpips:{weights_file}",
+        "weights_path": str(weights_file),
+        "sha256": digest,
+        "loaded_vgg_tensors": loaded_tensors,
+        "vgg_backbone_params": int(vgg_backbone_params),
+        "lpips_linear_params": int(lpips_lin_params),
+    }
+    return fn, info
 
 
 class ObjectEpisodeDataset:
@@ -313,7 +365,8 @@ class ObjectEpisodeDataset:
         max_pts_per_frame: int = 4000,
         seed: int = 0,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Compute simulator-frame ``(pos_mean, pos_std)`` from training observations only."""
+        """Compute simulator-frame ``(pos_mean, pos_std)`` from training observations only,
+        matching ``AlohaPackedPCDataset.compute_norm_params``."""
         if len(self.index) == 0:
             raise ValueError("Cannot compute normalization statistics from an empty dataset.")
         rng = np.random.default_rng(int(seed))
@@ -355,6 +408,20 @@ def compute_norm_params_from_paths(
         return ds.compute_norm_params(n_sample=n_sample, max_pts_per_frame=max_pts_per_frame, seed=seed)
 
 
+def _select_views(
+    render_views: Sequence[RenderView],
+    *,
+    render_views_per_step: int | None,
+    view_draw_seed: int | None,
+) -> tuple[list[RenderView], list[int], bool]:
+    total = len(render_views)
+    if render_views_per_step is None or render_views_per_step <= 0 or render_views_per_step >= total:
+        return list(render_views), list(range(total)), False
+    rng = np.random.default_rng(view_draw_seed)
+    chosen = sorted(int(i) for i in rng.choice(total, size=int(render_views_per_step), replace=False))
+    return [render_views[i] for i in chosen], chosen, True
+
+
 def compute_step_loss(
     codec: ObjectCodec,
     frame_points: FramePointCloud,
@@ -370,15 +437,20 @@ def compute_step_loss(
     sample_seed: int | None = None,
     consistency_seed: int | None = None,
     noise_seed: int | None = None,
+    view_draw_seed: int | None = None,
+    seed_choice_seed: int | None = None,
     gt_seed_prob: float = 0.5,
     use_gt_seeds_override: bool | None = None,
     override_seeds: torch.Tensor | None = None,
+    render_views_per_step: int | None = None,
+    render_obj_alpha: float = DEFAULT_RENDER_OBJ_ALPHA,
+    render_obj_band_px: int = DEFAULT_RENDER_OBJ_BAND_PX,
     max_points: int | None = None,
     max_consistency_points: int = DEFAULT_MAX_CONSISTENCY_POINTS,
     max_seeds: int | None = None,
     latent_noise_max: float = DEFAULT_LATENT_NOISE_MAX,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
-    """Compute one batch-size-1 object-only training or diagnostic loss step.
+    """Compute one batch-size-1 full-precision object-only loss step.
 
     Does NOT call ``backward()`` or ``optimizer.step()``.
     """
@@ -507,23 +579,39 @@ def compute_step_loss(
     n_gaussians = 0
     n_render_views = 0
     n_depth_views = 0
+    used_gt_seeds = False
+    empty_head = False
+    sampled_view_indices: list[int] = []
+    sampled_view_names: list[str] = []
+    view_sampling_adaptation = False
 
     if phase.seed_active:
         if override_seeds is not None:
             seeds = override_seeds.to(device=device, dtype=torch.long)
+            used_gt_seeds = bool(use_gt_seeds_override) if use_gt_seeds_override is not None else False
         else:
-            if use_gt_seeds_override is not None:
-                use_gt = bool(use_gt_seeds_override)
+            if not train:
+                # Validation and inference strictly use predicted scene occupancy only.
+                used_gt_seeds = False
+            elif use_gt_seeds_override is not None:
+                used_gt_seeds = bool(use_gt_seeds_override)
             else:
-                use_gt = bool(train and (random.random() < gt_seed_prob))
-            seed_mask = (occ_targets[-1] > 0.5) if use_gt else (occ_logits[-1].detach() > 0.0)
+                seed_rng = np.random.default_rng(seed_choice_seed)
+                used_gt_seeds = bool(seed_rng.random() < gt_seed_prob)
+            seed_mask = (occ_targets[-1] > 0.5) if used_gt_seeds else (occ_logits[-1].detach() > 0.0)
             seeds = seed_mask[:, 0].nonzero(as_tuple=False).long()
             seed_cap = codec.cfg.max_seeds if max_seeds is None else int(max_seeds)
             if seeds.shape[0] > seed_cap:
-                seeds = seeds[torch.randperm(seeds.shape[0], device=device)[:seed_cap]]
+                g_cap = None
+                if seed_choice_seed is not None:
+                    g_cap = torch.Generator(device=device)
+                    g_cap.manual_seed(int(seed_choice_seed) + 1)
+                seeds = seeds[torch.randperm(seeds.shape[0], device=device, generator=g_cap)[:seed_cap]]
 
         n_seeds = int(seeds.shape[0])
-        if n_seeds > 0:
+        if n_seeds == 0:
+            empty_head = True
+        else:
             # BigHeadRoundShim returns (r, r); evaluate this single emitted head ONCE.
             r, _ = codec.head(out["feat_finest"], seeds, bmin, vsize)
             n_gaussians = int(r["xyz"].shape[0] * r["xyz"].shape[1])
@@ -555,9 +643,16 @@ def compute_step_loss(
                 "quat": r["quat"].reshape(-1, 4),
             }
 
+            selected_views, sampled_view_indices, view_sampling_adaptation = _select_views(
+                render_views,
+                render_views_per_step=render_views_per_step if train else None,
+                view_draw_seed=view_draw_seed,
+            )
+            sampled_view_names = [v.name for v in selected_views]
+
             rcams: list[dict[str, Any]] = []
             dcams: list[dict[str, Any]] = []
-            for v in render_views:
+            for v in selected_views:
                 K_t = torch.from_numpy(v.K_crop).to(device)
                 vm_t = torch.from_numpy(v.viewmat_model).to(device)
                 valid_t = torch.from_numpy(v.valid_mask).to(device)
@@ -588,13 +683,17 @@ def compute_step_loss(
             n_depth_views = len(dcams)
 
             if rcams:
+                if lpips_fn is None:
+                    raise RuntimeError(
+                        "Real VGG16 lpips_fn is required for RGB rendering supervision (Update 4); got None."
+                    )
                 render_l1, render_lpips, render_dssim, _, _ = render_round_loss(
                     fg,
                     rcams,
                     lpips_fn=lpips_fn,
-                    obj_alpha=0.0,
-                    obj_band_px=0,
-                    band_outside_valid=False,
+                    obj_alpha=float(render_obj_alpha),
+                    obj_band_px=int(render_obj_band_px),
+                    band_outside_valid=DEFAULT_RENDER_BAND_OUTSIDE_VALID,
                     use_ssim=True,
                     bg=None,
                     gripper_weight=1.0,
@@ -628,6 +727,8 @@ def compute_step_loss(
         "particle_weight": phase.particle_weight,
         "geometry_only": geometry_only,
         "empty_support": empty_support,
+        "empty_head": empty_head,
+        "used_gt_seeds": used_gt_seeds,
         "n_points_total": frame_points.n_total,
         "n_points_in_bounds": frame_points.n_in_bounds,
         "n_points_out_of_bounds": frame_points.n_out_of_bounds,
@@ -635,13 +736,22 @@ def compute_step_loss(
         "n_points_consistency": n_consistency,
         "n_seeds": n_seeds,
         "n_gaussians": n_gaussians,
+        "total_available_views": len(render_views),
         "n_render_views": n_render_views,
         "n_depth_views": n_depth_views,
+        "view_sampling_adaptation": view_sampling_adaptation,
+        "sampled_view_indices": sampled_view_indices,
+        "sampled_view_names": sampled_view_names,
+        "render_obj_alpha": float(render_obj_alpha),
+        "render_obj_band_px": int(render_obj_band_px),
+        "render_band_outside_valid": DEFAULT_RENDER_BAND_OUTSIDE_VALID,
         "noise_std": float(noise_std),
         "consistency_empty_fallback": cons_fallback,
-        "lpips_label": lpips_label if (phase.seed_active and n_render_views > 0 and lpips_fn is not None) else "inactive",
+        "lpips_label": lpips_label if (phase.seed_active and n_render_views > 0) else "inactive",
         "sample_seed": sample_seed,
         "consistency_seed": consistency_seed,
+        "view_draw_seed": view_draw_seed,
+        "seed_choice_seed": seed_choice_seed,
         "occ_bce_levels": [float(occ_dict[f"occ_bce_{i}"]) for i in range(levels)],
         "occ_bce_sum": float(sum(occ_dict[f"occ_bce_{i}"] for i in range(levels))),
         "occ_rgb": 0.0 if geometry_only else float(occ_dict["rgb"]),
@@ -667,7 +777,7 @@ def compute_step_loss(
 
 @dataclass(frozen=True)
 class TrainConfig:
-    """Reference object-codec training hyperparameters (Section 6 Task 8)."""
+    """Reference object-codec training hyperparameters (Contract Updates 3, 4, 6)."""
 
     n_epochs: int = DEFAULT_N_EPOCHS
     iters: int = DEFAULT_ITERS
@@ -683,14 +793,32 @@ class TrainConfig:
     warmup: int = DEFAULT_WARMUP
     grad_clip: float = DEFAULT_GRAD_CLIP
     latent_noise_max: float = DEFAULT_LATENT_NOISE_MAX
+    render_views_per_step: int | None = None
+    render_obj_alpha: float = DEFAULT_RENDER_OBJ_ALPHA
+    render_obj_band_px: int = DEFAULT_RENDER_OBJ_BAND_PX
+    max_nonfinite_steps: int = 1
     color_aug: bool = False
-    seed: int = 0
+    seed: int = 1701
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
-def capture_rng_state() -> dict[str, Any]:
+def _to_primitive(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {str(k): _to_primitive(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_primitive(v) for v in obj]
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    return obj
+
+
+def capture_rng_state(step_rng: np.random.Generator | None = None) -> dict[str, Any]:
     """Capture RNG states as primitive/tensor values compatible with ``weights_only=True``."""
     py_ver, py_inner, py_gauss = random.getstate()
     state: dict[str, Any] = {
@@ -699,10 +827,15 @@ def capture_rng_state() -> dict[str, Any]:
     }
     if torch.cuda.is_available():
         state["torch_cuda"] = torch.cuda.get_rng_state()
+    if step_rng is not None:
+        state["numpy_step_rng"] = _to_primitive(step_rng.bit_generator.state)
     return state
 
 
-def restore_rng_state(state: dict[str, Any] | None) -> None:
+def restore_rng_state(
+    state: dict[str, Any] | None,
+    step_rng: np.random.Generator | None = None,
+) -> None:
     if not state:
         return
     if "python" in state:
@@ -712,6 +845,67 @@ def restore_rng_state(state: dict[str, Any] | None) -> None:
         torch.set_rng_state(state["torch_cpu"].cpu())
     if "torch_cuda" in state and torch.cuda.is_available():
         torch.cuda.set_rng_state(state["torch_cuda"].cpu())
+    if step_rng is not None and "numpy_step_rng" in state:
+        step_rng.bit_generator.state = state["numpy_step_rng"]
+
+
+def parameters_are_finite(codec: ObjectCodec) -> bool:
+    for p in codec.parameters():
+        if not bool(torch.isfinite(p.detach()).all()):
+            return False
+    return True
+
+
+def check_step_finite(
+    loss: torch.Tensor,
+    components: dict[str, Any],
+    active_params: Sequence[torch.nn.Parameter],
+    grad_clip: float,
+) -> tuple[bool, bool, float]:
+    """Check finite loss/components and clip+check finite gradients before ``optimizer.step()``."""
+    scalar_keys = (
+        "total",
+        "occ_bce_sum",
+        "occ_rgb_total",
+        "consistency_weighted",
+        "chamfer_weighted",
+        "render_rgb_weighted",
+        "render_depth_weighted",
+    )
+    loss_finite = bool(torch.isfinite(loss.detach()).all()) and all(
+        np.isfinite(float(components[k])) for k in scalar_keys
+    )
+    if not active_params:
+        return loss_finite, True, 0.0
+    for p in active_params:
+        if p.grad is not None and not bool(torch.isfinite(p.grad).all()):
+            return loss_finite, False, float("nan")
+    grad_norm_t = torch.nn.utils.clip_grad_norm_(list(active_params), float(grad_clip))
+    grad_norm = float(grad_norm_t.detach().item()) if torch.is_tensor(grad_norm_t) else float(grad_norm_t)
+    grad_finite = bool(np.isfinite(grad_norm))
+    return loss_finite, grad_finite, grad_norm
+
+
+def append_curve_row(curve_path: Path, row: dict[str, Any]) -> None:
+    """Append one update row to tab-separated ``curve.tsv`` (creating header if absent)."""
+    write_header = (not curve_path.exists()) or curve_path.stat().st_size == 0
+    curve_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(curve_path, "a", encoding="utf-8") as cf:
+        if write_header:
+            cf.write("\t".join(CURVE_COLUMNS) + "\n")
+        vals = []
+        for col in CURVE_COLUMNS:
+            v = row.get(col, "")
+            if isinstance(v, bool):
+                vals.append("1" if v else "0")
+            elif isinstance(v, float):
+                vals.append(f"{v:.8g}")
+            elif v is None:
+                vals.append("")
+            else:
+                vals.append(str(v))
+        cf.write("\t".join(vals) + "\n")
+        cf.flush()
 
 
 def save_checkpoint(
@@ -728,8 +922,12 @@ def save_checkpoint(
     pos_std: np.ndarray,
     train_cfg: TrainConfig,
     completed_epoch: bool = True,
+    step_rng: np.random.Generator | None = None,
+    require_finite: bool = True,
 ) -> Path:
     """Atomically write a resumable, ``weights_only=True``-compatible checkpoint."""
+    if require_finite and not parameters_are_finite(codec):
+        raise RuntimeError(f"Refusing to overwrite {path}: codec contains non-finite parameters.")
     dst = Path(path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(dst.suffix + ".tmp")
@@ -749,7 +947,7 @@ def save_checkpoint(
         "best_val_loss": float(best_val_loss),
         "pos_mean": [float(v) for v in np.asarray(pos_mean, dtype=np.float32).reshape(3)],
         "pos_std": [float(v) for v in np.asarray(pos_std, dtype=np.float32).reshape(3)],
-        "rng_state": capture_rng_state(),
+        "rng_state": capture_rng_state(step_rng),
     }
     torch.save(payload, tmp)
     os.replace(tmp, dst)
@@ -763,6 +961,7 @@ def load_training_checkpoint(
     scheduler: torch.optim.lr_scheduler.LRScheduler,
     *,
     device: str | torch.device = "cuda",
+    step_rng: np.random.Generator | None = None,
 ) -> dict[str, Any]:
     """Restore model, head, optimizer, scheduler, counters, and RNG state using ``weights_only=True``."""
     ck = torch.load(Path(path), map_location="cpu", weights_only=True)
@@ -775,7 +974,7 @@ def load_training_checkpoint(
             if torch.is_tensor(v):
                 st[k] = v.to(device)
     scheduler.load_state_dict(ck["scheduler_state_dict"])
-    restore_rng_state(ck.get("rng_state"))
+    restore_rng_state(ck.get("rng_state"), step_rng=step_rng)
     return {
         "epoch": int(ck["epoch"]),
         "epoch_step": int(ck["epoch_step"]),
@@ -812,6 +1011,9 @@ def run_frozen_gradient_check(
     lpips_label: str = "none",
     override_seeds: torch.Tensor | None = None,
     color_transform: ColorTransform | None = None,
+    render_views_per_step: int | None = None,
+    render_obj_alpha: float = DEFAULT_RENDER_OBJ_ALPHA,
+    render_obj_band_px: int = DEFAULT_RENDER_OBJ_BAND_PX,
     phase_a: int = DEFAULT_PHASE_A,
     phase_b: int = DEFAULT_PHASE_B,
 ) -> list[dict[str, Any]]:
@@ -838,13 +1040,20 @@ def run_frozen_gradient_check(
             sample_seed=100 + ep,
             consistency_seed=200 + ep,
             noise_seed=300 + ep,
+            view_draw_seed=400 + ep,
+            seed_choice_seed=500 + ep,
             use_gt_seeds_override=True,
             override_seeds=override_seeds,
+            render_views_per_step=render_views_per_step,
+            render_obj_alpha=render_obj_alpha,
+            render_obj_band_px=render_obj_band_px,
         )
         vae_grad_norm = 0.0
         head_grad_norm = 0.0
         n_vae_grads = 0
         n_head_grads = 0
+        loss_finite = bool(torch.isfinite(loss.detach()).all())
+        grad_finite = True
         if loss.requires_grad:
             loss.backward()
             vae_norms = [
@@ -861,6 +1070,9 @@ def run_frozen_gradient_check(
             n_head_grads = len(head_norms)
             vae_grad_norm = float(np.sqrt(sum(g * g for g in vae_norms))) if vae_norms else 0.0
             head_grad_norm = float(np.sqrt(sum(g * g for g in head_norms))) if head_norms else 0.0
+            grad_finite = bool(np.isfinite(vae_grad_norm) and np.isfinite(head_grad_norm))
+        if torch.cuda.is_available() and next(codec.parameters()).is_cuda:
+            torch.cuda.synchronize()
         dt = time.perf_counter() - t0
         codec.zero_grad(set_to_none=True)
 
@@ -874,6 +1086,8 @@ def run_frozen_gradient_check(
         results.append(
             {
                 **comp,
+                "loss_finite": loss_finite,
+                "grad_finite": grad_finite,
                 "vae_any_requires_grad": any(p.requires_grad for p in codec.vae.parameters()),
                 "head_any_requires_grad": any(p.requires_grad for p in codec.head.parameters()),
                 "vae_grad_tensors": n_vae_grads,
@@ -898,17 +1112,19 @@ def train_loop(
     norm_params_path: str | Path | None = None,
     resume_path: str | Path | None = None,
     vgg_weights_path: str | Path | None = None,
-    allow_synthetic_lpips: bool = False,
     on_update_hook: Callable[[dict[str, Any]], None] | None = None,
 ) -> Path:
-    """Complete resumable training loop (invoked only after training authorization)."""
+    """Complete monitored, resumable training loop (invoked only after training authorization)."""
     random.seed(train_cfg.seed)
     np.random.seed(train_cfg.seed)
     torch.manual_seed(train_cfg.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(train_cfg.seed)
 
     out = Path(out_dir)
     ckpt_dir = out / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
+    curve_path = out / "curve.tsv"
     ws = WorkspaceBounds.from_ranges(codec_cfg.x_range, codec_cfg.y_range, codec_cfg.z_range)
 
     with ObjectEpisodeDataset(train_paths, workspace=ws, context="train_codec:train") as train_ds, ObjectEpisodeDataset(
@@ -919,15 +1135,29 @@ def train_loop(
             d = np.load(norm_file)
             pos_mean, pos_std = d["pos_mean"].astype(np.float32), d["pos_std"].astype(np.float32)
         else:
-            pos_mean, pos_std = train_ds.compute_norm_params(seed=train_cfg.seed)
+            pos_mean, pos_std = train_ds.compute_norm_params(seed=0)
             np.savez(norm_file, pos_mean=pos_mean, pos_std=pos_std)
 
         codec = build_object_codec(codec_cfg, device=device)
         optimizer, scheduler = make_optimizer_and_scheduler(codec, train_cfg)
-        lpips_fn, lpips_label = resolve_lpips(
-            device, vgg_weights_path=vgg_weights_path, allow_synthetic=allow_synthetic_lpips
+        lpips_fn, lpips_info = load_local_vgg_lpips(device, vgg_weights_path=vgg_weights_path)
+        lpips_label = str(lpips_info["label"])
+        (out / "run_config.json").write_text(
+            json.dumps(
+                {
+                    "codec_config": codec_cfg.to_dict(),
+                    "train_config": train_cfg.to_dict(),
+                    "lpips_info": lpips_info,
+                    "train_episodes": [str(p) for p in train_paths],
+                    "val_episodes": [str(p) for p in (val_paths or train_paths)],
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
         )
 
+        step_rng = np.random.default_rng(train_cfg.seed)
         start_epoch = 0
         start_epoch_step = 0
         global_step = 0
@@ -936,9 +1166,13 @@ def train_loop(
         if resume_path is not None:
             r_path = Path(resume_path)
             if str(resume_path) == "auto":
-                r_path = ckpt_dir / "latest.pth"
+                r_path = ckpt_dir / "last_valid.pth"
+                if not r_path.is_file():
+                    r_path = ckpt_dir / "latest.pth"
             if r_path.is_file():
-                restored = load_training_checkpoint(r_path, codec, optimizer, scheduler, device=device)
+                restored = load_training_checkpoint(
+                    r_path, codec, optimizer, scheduler, device=device, step_rng=step_rng
+                )
                 pos_mean, pos_std = restored["pos_mean"], restored["pos_std"]
                 global_step = restored["global_step"]
                 best_val = restored["best_val_loss"]
@@ -949,8 +1183,8 @@ def train_loop(
                     start_epoch = restored["epoch"]
                     start_epoch_step = restored["epoch_step"] + 1
 
-        step_rng = np.random.default_rng(train_cfg.seed + global_step)
         val_loss = float("inf")
+        consecutive_nonfinite = 0
 
         for epoch in range(start_epoch, train_cfg.n_epochs):
             phase = phase_schedule(epoch, phase_a=train_cfg.phase_a, phase_b=train_cfg.phase_b)
@@ -965,8 +1199,14 @@ def train_loop(
             for ep_step in range(ep_start_step, train_cfg.iters):
                 t0 = time.perf_counter()
                 ds_idx = int(step_rng.integers(0, len(train_ds)))
+                sample_seed = int(step_rng.integers(0, 2**31 - 1))
+                consistency_seed = int(step_rng.integers(0, 2**31 - 1))
+                noise_seed = int(step_rng.integers(0, 2**31 - 1))
+                view_draw_seed = int(step_rng.integers(0, 2**31 - 1))
+                seed_choice_seed = int(step_rng.integers(0, 2**31 - 1))
+
                 pts, views, _ = train_ds.get_frame(ds_idx)
-                ct = ColorTransform.from_seed(train_cfg.seed + global_step + 1) if train_cfg.color_aug else None
+                ct = ColorTransform.from_seed(int(step_rng.integers(0, 2**31 - 1))) if train_cfg.color_aug else None
 
                 loss, comp = compute_step_loss(
                     codec,
@@ -979,29 +1219,50 @@ def train_loop(
                     lpips_fn=lpips_fn,
                     lpips_label=lpips_label,
                     color_transform=ct,
-                    sample_seed=int(step_rng.integers(0, 2**31 - 1)),
-                    consistency_seed=int(step_rng.integers(0, 2**31 - 1)),
-                    noise_seed=int(step_rng.integers(0, 2**31 - 1)),
+                    sample_seed=sample_seed,
+                    consistency_seed=consistency_seed,
+                    noise_seed=noise_seed,
+                    view_draw_seed=view_draw_seed,
+                    seed_choice_seed=seed_choice_seed,
+                    render_views_per_step=train_cfg.render_views_per_step,
+                    render_obj_alpha=train_cfg.render_obj_alpha,
+                    render_obj_band_px=train_cfg.render_obj_band_px,
                     latent_noise_max=train_cfg.latent_noise_max,
                 )
 
                 stepped = False
-                if loss.requires_grad and bool(torch.isfinite(loss.detach())):
-                    optimizer.zero_grad(set_to_none=True)
-                    loss.backward()
-                    active_params = [
-                        p for g in optimizer.param_groups for p in g["params"] if p.requires_grad and p.grad is not None
-                    ]
-                    grad_norm = (
-                        torch.nn.utils.clip_grad_norm_(active_params, train_cfg.grad_clip)
-                        if active_params
-                        else torch.tensor(0.0, device=device)
-                    )
-                    if bool(torch.isfinite(grad_norm)):
-                        optimizer.step()
-                        stepped = True
+                loss_finite = bool(torch.isfinite(loss.detach()).all())
+                grad_finite = True
+                grad_norm = 0.0
+
+                if loss.requires_grad:
+                    if loss_finite:
+                        optimizer.zero_grad(set_to_none=True)
+                        loss.backward()
+                        active_params = [
+                            p
+                            for g in optimizer.param_groups
+                            for p in g["params"]
+                            if p.requires_grad and p.grad is not None
+                        ]
+                        loss_finite, grad_finite, grad_norm = check_step_finite(
+                            loss, comp, active_params, train_cfg.grad_clip
+                        )
+                        if loss_finite and grad_finite:
+                            optimizer.step()
+                            stepped = True
+                            consecutive_nonfinite = 0
+                        else:
+                            optimizer.zero_grad(set_to_none=True)
+                            consecutive_nonfinite += 1
                     else:
                         optimizer.zero_grad(set_to_none=True)
+                        grad_finite = False
+                        consecutive_nonfinite += 1
+                else:
+                    # Empty head during Phase B (frozen VAE): no trainable loss terms on this step.
+                    if not loss_finite:
+                        consecutive_nonfinite += 1
 
                 if torch.cuda.is_available() and str(device).startswith("cuda"):
                     torch.cuda.synchronize()
@@ -1011,35 +1272,63 @@ def train_loop(
                 global_step += 1
 
                 step_record = {
+                    **comp,
                     "epoch": epoch,
                     "epoch_step": ep_step,
                     "global_step": global_step,
-                    "phase": phase.name,
-                    "loss": float(comp["total"]),
+                    "ds_idx": ds_idx,
+                    "lr": float(optimizer.param_groups[0]["lr"]),
+                    "grad_norm": float(grad_norm),
+                    "loss_finite": loss_finite,
+                    "grad_finite": grad_finite,
                     "stepped": stepped,
                     "update_time_s": float(dt),
-                    "lr": float(optimizer.param_groups[0]["lr"]),
                 }
+                append_curve_row(curve_path, step_record)
                 if on_update_hook is not None:
                     on_update_hook(step_record)
                 with open(out / "updates.jsonl", "a", encoding="utf-8") as uf:
                     uf.write(json.dumps(step_record) + "\n")
 
-                if train_cfg.checkpoint_every_updates > 0 and (global_step % train_cfg.checkpoint_every_updates == 0):
-                    save_checkpoint(
-                        ckpt_dir / "latest.pth",
-                        codec,
-                        optimizer,
-                        scheduler,
-                        epoch=epoch,
-                        epoch_step=ep_step,
-                        global_step=global_step,
-                        best_val_loss=best_val,
-                        pos_mean=pos_mean,
-                        pos_std=pos_std,
-                        train_cfg=train_cfg,
-                        completed_epoch=False,
+                if consecutive_nonfinite >= train_cfg.max_nonfinite_steps:
+                    raise RuntimeError(
+                        f"Stopping training at global_step={global_step} (epoch={epoch}, ep_step={ep_step}): "
+                        f"non-finite loss/grad detected (loss_finite={loss_finite}, grad_finite={grad_finite}, "
+                        f"grad_norm={grad_norm}). Last valid checkpoint preserved at {ckpt_dir / 'last_valid.pth'}."
                     )
+
+                if train_cfg.checkpoint_every_updates > 0 and (global_step % train_cfg.checkpoint_every_updates == 0):
+                    if parameters_are_finite(codec):
+                        save_checkpoint(
+                            ckpt_dir / "last_valid.pth",
+                            codec,
+                            optimizer,
+                            scheduler,
+                            epoch=epoch,
+                            epoch_step=ep_step,
+                            global_step=global_step,
+                            best_val_loss=best_val,
+                            pos_mean=pos_mean,
+                            pos_std=pos_std,
+                            train_cfg=train_cfg,
+                            completed_epoch=False,
+                            step_rng=step_rng,
+                        )
+                        save_checkpoint(
+                            ckpt_dir / "latest.pth",
+                            codec,
+                            optimizer,
+                            scheduler,
+                            epoch=epoch,
+                            epoch_step=ep_step,
+                            global_step=global_step,
+                            best_val_loss=best_val,
+                            pos_mean=pos_mean,
+                            pos_std=pos_std,
+                            train_cfg=train_cfg,
+                            completed_epoch=False,
+                            step_rng=step_rng,
+                        )
 
             scheduler.step()
             ep_time = time.perf_counter() - ep_t0
@@ -1070,6 +1359,8 @@ def train_loop(
                             lpips_label=lpips_label,
                             sample_seed=vi,
                             consistency_seed=10_000 + vi,
+                            render_obj_alpha=train_cfg.render_obj_alpha,
+                            render_obj_band_px=train_cfg.render_obj_band_px,
                         )
                         val_losses.append(float(vcomp["total"]))
                 val_loss = float(np.mean(val_losses)) if val_losses else float("inf")
@@ -1097,24 +1388,9 @@ def train_loop(
             with open(out / "metrics.jsonl", "a", encoding="utf-8") as mf:
                 mf.write(json.dumps(summary) + "\n")
 
-            save_checkpoint(
-                ckpt_dir / "latest.pth",
-                codec,
-                optimizer,
-                scheduler,
-                epoch=epoch,
-                epoch_step=train_cfg.iters - 1,
-                global_step=global_step,
-                best_val_loss=best_val,
-                pos_mean=pos_mean,
-                pos_std=pos_std,
-                train_cfg=train_cfg,
-                completed_epoch=True,
-            )
-            if val_loss < best_val:
-                best_val = val_loss
+            if parameters_are_finite(codec):
                 save_checkpoint(
-                    ckpt_dir / "best.pth",
+                    ckpt_dir / "last_valid.pth",
                     codec,
                     optimizer,
                     scheduler,
@@ -1126,10 +1402,10 @@ def train_loop(
                     pos_std=pos_std,
                     train_cfg=train_cfg,
                     completed_epoch=True,
+                    step_rng=step_rng,
                 )
-            if (epoch + 1) % train_cfg.save_interval == 0:
                 save_checkpoint(
-                    ckpt_dir / f"model_{epoch}.pth",
+                    ckpt_dir / "latest.pth",
                     codec,
                     optimizer,
                     scheduler,
@@ -1141,9 +1417,43 @@ def train_loop(
                     pos_std=pos_std,
                     train_cfg=train_cfg,
                     completed_epoch=True,
+                    step_rng=step_rng,
                 )
+                if val_loss < best_val:
+                    best_val = val_loss
+                    save_checkpoint(
+                        ckpt_dir / "best.pth",
+                        codec,
+                        optimizer,
+                        scheduler,
+                        epoch=epoch,
+                        epoch_step=train_cfg.iters - 1,
+                        global_step=global_step,
+                        best_val_loss=best_val,
+                        pos_mean=pos_mean,
+                        pos_std=pos_std,
+                        train_cfg=train_cfg,
+                        completed_epoch=True,
+                        step_rng=step_rng,
+                    )
+                if (epoch + 1) % train_cfg.save_interval == 0:
+                    save_checkpoint(
+                        ckpt_dir / f"model_{epoch}.pth",
+                        codec,
+                        optimizer,
+                        scheduler,
+                        epoch=epoch,
+                        epoch_step=train_cfg.iters - 1,
+                        global_step=global_step,
+                        best_val_loss=best_val,
+                        pos_mean=pos_mean,
+                        pos_std=pos_std,
+                        train_cfg=train_cfg,
+                        completed_epoch=True,
+                        step_rng=step_rng,
+                    )
 
-    return ckpt_dir / "latest.pth"
+    return ckpt_dir / "last_valid.pth"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1167,13 +1477,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--min-lr", type=float, default=DEFAULT_MIN_LR)
     p.add_argument("--weight-decay", type=float, default=DEFAULT_WEIGHT_DECAY)
     p.add_argument("--warmup", type=int, default=DEFAULT_WARMUP)
+    p.add_argument("--render-views-per-step", type=int, default=None)
+    p.add_argument("--render-obj-alpha", type=float, default=DEFAULT_RENDER_OBJ_ALPHA)
+    p.add_argument("--render-obj-band-px", type=int, default=DEFAULT_RENDER_OBJ_BAND_PX)
+    p.add_argument("--max-nonfinite-steps", type=int, default=1)
     p.add_argument("--color-aug", action="store_true")
     p.add_argument("--norm-params", default=None)
     p.add_argument("--resume", default=None)
     p.add_argument("--vgg-weights", default=None)
-    p.add_argument("--allow-synthetic-lpips", action="store_true")
     p.add_argument("--device", default="cuda")
-    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--seed", type=int, default=1701)
     p.add_argument(
         "--check-only",
         action="store_true",
@@ -1207,6 +1520,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         min_lr=args.min_lr,
         weight_decay=args.weight_decay,
         warmup=args.warmup,
+        render_views_per_step=args.render_views_per_step,
+        render_obj_alpha=args.render_obj_alpha,
+        render_obj_band_px=args.render_obj_band_px,
+        max_nonfinite_steps=args.max_nonfinite_steps,
         color_aug=args.color_aug,
         seed=args.seed,
     )
@@ -1215,14 +1532,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         out = Path(args.out_dir)
         out.mkdir(parents=True, exist_ok=True)
         with ObjectEpisodeDataset(args.train_episodes, workspace=ws, context="train_codec:check_only") as ds:
-            pos_mean, pos_std = ds.compute_norm_params(seed=args.seed)
+            pos_mean, pos_std = ds.compute_norm_params(seed=0)
             pts, views, _ = ds.get_frame(0)
         codec = build_object_codec(codec_cfg, device=args.device)
-        lpips_fn, lpips_label = resolve_lpips(
-            args.device,
-            vgg_weights_path=args.vgg_weights,
-            allow_synthetic=args.allow_synthetic_lpips,
-        )
+        lpips_fn, lpips_info = load_local_vgg_lpips(args.device, vgg_weights_path=args.vgg_weights)
         res = run_frozen_gradient_check(
             codec,
             pts,
@@ -1231,12 +1544,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             pos_std,
             epochs=(0, args.phase_a, args.phase_a + args.phase_b),
             lpips_fn=lpips_fn,
-            lpips_label=lpips_label,
+            lpips_label=str(lpips_info["label"]),
+            render_views_per_step=args.render_views_per_step,
+            render_obj_alpha=args.render_obj_alpha,
+            render_obj_band_px=args.render_obj_band_px,
             phase_a=args.phase_a,
             phase_b=args.phase_b,
         )
-        (out / "check_only.json").write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
-        print(json.dumps(res, indent=2), flush=True)
+        (out / "check_only.json").write_text(
+            json.dumps({"lpips_info": lpips_info, "phases": res}, indent=2) + "\n", encoding="utf-8"
+        )
+        print(json.dumps({"lpips_info": lpips_info, "phases": res}, indent=2), flush=True)
         return 0
 
     train_loop(
@@ -1249,7 +1567,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         norm_params_path=args.norm_params,
         resume_path=args.resume,
         vgg_weights_path=args.vgg_weights,
-        allow_synthetic_lpips=args.allow_synthetic_lpips,
     )
     return 0
 

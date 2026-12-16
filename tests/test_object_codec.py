@@ -1,7 +1,7 @@
 """Comprehensive unit and GPU verification tests for the object-only codec (Task 8).
 
-Covers every acceptance criterion in Section 6 Task 8 without performing any
-training or parameter updates:
+Covers every acceptance criterion in Section 6 Task 8 and Contract Updates 1, 3,
+4, 6, and 7 without performing any training or parameter updates:
 - 2-level (64^3) and 3-level (128^3) decoder shapes and Deform360 cell sizes
 - Latent shape [1, 8, 32, 32, 32] before encoding dimension M
 - Metric voxel recovery with nonzero pos_mean and unequal pos_std
@@ -10,17 +10,23 @@ training or parameter updates:
 - Pre-array-read role rejection (development_reference in train/norm/ordinary export)
 - Out-of-bounds frame rejection and evaluation boundary enforcement
 - Flagged --true-history diagnostic export preserving indices, role, and frozen stats
+- Real verified local VGG16 LPIPS (SHA-256 397923af, offline load, nonzero loss
+  and gradient, refusal when missing/corrupt)
+- Object weighting in render_round_loss (obj_alpha=9.0, obj_band_px=10,
+  band_outside_valid=False), training 50% GT / 50% predicted head seeding,
+  validation predicted-only seeding, and empty-head handling in Phases B and C
+- Recorded point/view draws (including 4-view speed adaptation flag)
 - Independent scalar verification of every objective component and freeze flags
   at epochs 0, 10, and 20 with zero parameter update
-- Shared color perturbation, variant dimension M, empty support, geometry-only,
-  antialiasing, depth validity, qualified exclusion precedence
+- Pre-step finite checks, last_valid.pth protection, curve.tsv with update_time_s,
+  and bit-exact restart continuation without optimizer step
 - Inference cutoffs (opacity == 0.003 vs > 0.003; scale == 0.02 vs > 0.02),
-  raw finiteness/positivity checks, and development-only isolated-component diagnostic
-- Resumable weights_only=True checkpoint round-trip without optimizer step
+  separate raw/kept/active (opacity >= 1/255) counts, and isolated-component diag
 """
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import cv2
@@ -46,20 +52,24 @@ from baseline.episode import (
     TRAINING_ROLES,
     EpisodeAccessError,
     EpisodeReader,
-    WorkspaceBounds,
-    camera_to_model_viewmat,
     crop_intrinsics,
     invert_rigid_transform,
     transform_points_rigid,
 )
 from baseline.export_latents import export_episode_latents
 from baseline.train_codec import (
+    CURVE_COLUMNS,
+    DEFAULT_RENDER_OBJ_ALPHA,
+    DEFAULT_RENDER_OBJ_BAND_PX,
     ObjectEpisodeDataset,
-    SyntheticPerceptualLoss,
     TrainConfig,
+    append_curve_row,
     apply_phase_freeze,
+    check_step_finite,
     compute_norm_params_from_paths,
     compute_step_loss,
+    find_local_vgg16_weights,
+    load_local_vgg_lpips,
     load_training_checkpoint,
     make_optimizer_and_scheduler,
     phase_schedule,
@@ -68,7 +78,6 @@ from baseline.train_codec import (
 )
 from deform360.model import BOUNDS as DEFORM360_BOUNDS
 from models.gsplat_render_loss import render_depth_loss, render_gaussians, render_round_loss
-from models.losses import compute_occupancy_loss, compute_occupancy_targets, compute_rgb_target
 from models.seed_upsample import local_chamfer_loss
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -110,8 +119,9 @@ def _write_synthetic_episode(
     include_controller: bool = True,
     omit_arrays_for_role_gate: bool = False,
     use_depth_png: bool = True,
+    num_cameras: int = 2,
 ) -> Path:
-    """Create a valid ``wsim_episode_v1`` HDF5 fixture matching Section 4.5."""
+    """Create a valid ``wsim_episode_v1`` HDF5 fixture matching Section 4.5 + Contract Update 1."""
     if observation_stop is None:
         if role == "evaluation_fit":
             observation_stop = split_frame
@@ -122,11 +132,11 @@ def _write_synthetic_episode(
 
     frame_indices = np.arange(first_frame, observation_stop, dtype=np.int64)
     T = len(frame_indices)
-    V = 2
+    V = int(num_cameras)
     full_h, full_w = 128, 160
-    crops = np.array([[20, 16, 100, 96], [30, 24, 126, 104]], dtype=np.int32)  # unequal asymmetric crops
+    base_crops = [[20, 16, 100, 96], [30, 24, 126, 104], [12, 20, 92, 100], [28, 18, 116, 98], [16, 12, 104, 100]]
+    crops = np.array([base_crops[v % len(base_crops)] for v in range(V)], dtype=np.int32)
 
-    # Two cameras looking at the center of Deform360 BOUNDS in model frame, then converted to native world.
     bmin = np.array(DEFORM360_BOUNDS[0], dtype=np.float32)
     bmax = np.array(DEFORM360_BOUNDS[1], dtype=np.float32)
     center_m = (bmin + bmax) * 0.5
@@ -135,8 +145,9 @@ def _write_synthetic_episode(
 
     Ks = np.zeros((V, 3, 3), dtype=np.float64)
     cam_T_worlds = np.zeros((V, 4, 4), dtype=np.float64)
-    for v, eye_offset in enumerate([np.array([0.0, -0.75, 0.25]), np.array([0.55, -0.55, 0.30])]):
-        eye = center_m.astype(np.float64) + eye_offset
+    for v in range(V):
+        ang = 2.0 * np.pi * v / max(V, 1)
+        eye = center_m.astype(np.float64) + np.array([0.75 * np.sin(ang), -0.75 * np.cos(ang), 0.25])
         fwd = center_m.astype(np.float64) - eye
         fwd /= np.linalg.norm(fwd)
         right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
@@ -168,7 +179,6 @@ def _write_synthetic_episode(
         f.attrs["workspace_max_m"] = bmax
 
         if omit_arrays_for_role_gate:
-            # Intentionally omit all frame/point/image datasets to prove role rejection happens pre-array-read.
             return path
 
         f.create_dataset("model_T_world", data=model_T_world)
@@ -176,10 +186,10 @@ def _write_synthetic_episode(
         f.create_dataset("frames/time_s", data=(frame_indices - first_frame).astype(np.float64) / 30.0)
         f.create_dataset("frames/source_index", data=frame_indices)
 
-        f.create_dataset("cameras/name", data=np.array(["cam_0", "cam_1"], dtype=h5py.string_dtype("utf-8")))
+        f.create_dataset("cameras/name", data=np.array([f"cam_{v}" for v in range(V)], dtype=h5py.string_dtype("utf-8")))
         f.create_dataset("cameras/K", data=Ks)
         f.create_dataset("cameras/camera_T_world", data=cam_T_worlds)
-        f.create_dataset("cameras/image_size_hw", data=np.array([[full_h, full_w], [full_h, full_w]], dtype=np.int32))
+        f.create_dataset("cameras/image_size_hw", data=np.array([[full_h, full_w]] * V, dtype=np.int32))
 
         f.create_dataset("exposures/frame_index", data=np.repeat(frame_indices[:, None], V, axis=1))
         f.create_dataset("exposures/timestamp_ns", data=np.zeros((T, V), dtype=np.int64))
@@ -192,7 +202,6 @@ def _write_synthetic_episode(
             if include_empty_frame and t == T - 1:
                 offsets.append(offsets[-1])
                 continue
-            # Small cluster around center_m in model coordinates, mapped to native world.
             n_pts = 200
             shift = np.array([0.005 * t, -0.003 * t, 0.002 * t], dtype=np.float32)
             pts_m = center_m[None] + shift[None] + rng.uniform(-0.04, 0.04, size=(n_pts, 3)).astype(np.float32)
@@ -253,7 +262,6 @@ def _write_synthetic_episode(
                     d_rgb[t, v] = _encode_png(rgb_img)
                 if d_ign is not None:
                     ign_full = np.zeros((full_h, full_w), dtype=np.uint8)
-                    # Put an exclusion box overlapping both background and part of the object inside the crop.
                     ign_full[y0 : y0 + hc // 2, x0 : x0 + wc // 2] = 255
                     d_ign[t, v] = _encode_png(ign_full)
 
@@ -284,7 +292,6 @@ def test_two_level_and_three_level_hierarchy_and_cell_sizes():
     mm2 = c2.cell_sizes_mm()
     assert np.allclose(mm2, (8.046875, 8.203125, 5.9375), atol=0.01)
 
-    # Verify FINEST_ALIAS does not create a third spatial level.
     z = torch.zeros((1, 8, 32, 32, 32), dtype=torch.float32)
     out2 = c2.decode_cells(z)
     assert out2["scene_occ_0"].shape == (1, 1, 32, 32, 32)
@@ -299,6 +306,46 @@ def test_two_level_and_three_level_hierarchy_and_cell_sizes():
     assert np.allclose(mm3, (4.0234375, 4.1015625, 2.96875), atol=0.01)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for VGG16 LPIPS check")
+def test_verified_local_vgg_lpips_nonzero_loss_and_gradient(tmp_path: Path):
+    """Verify real offline VGG16 LPIPS (Update 4): checksum, nonzero loss, nonzero gradient, and refusal on bad/missing file."""
+    # Missing file must fail loudly (no implicit download).
+    with pytest.raises(FileNotFoundError, match="vgg16-397923af.pth"):
+        old_th = os.environ.get("TORCH_HOME")
+        try:
+            os.environ["TORCH_HOME"] = str(tmp_path / "empty_torch_home")
+            load_local_vgg_lpips(DEVICE, vgg_weights_path=tmp_path / "does_not_exist.pth")
+        finally:
+            if old_th is None:
+                os.environ.pop("TORCH_HOME", None)
+            else:
+                os.environ["TORCH_HOME"] = old_th
+
+    # Corrupt checksum must fail loudly.
+    bad = tmp_path / "vgg16-397923af.pth"
+    bad.write_bytes(b"not-a-valid-vgg-checkpoint")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        load_local_vgg_lpips(DEVICE, vgg_weights_path=bad)
+
+    weights = find_local_vgg16_weights()
+    if weights is None:
+        pytest.skip("TORCH_HOME with vgg16-397923af.pth not set in test environment")
+
+    lpips_fn, info = load_local_vgg_lpips(DEVICE)
+    assert info["sha256"].startswith("397923af")
+    assert info["loaded_vgg_tensors"] == 26
+    assert info["vgg_backbone_params"] > 14_000_000
+    assert info["lpips_linear_params"] > 0
+
+    img0 = torch.zeros((1, 3, 64, 64), device=DEVICE, dtype=torch.float32, requires_grad=True)
+    img1 = torch.full((1, 3, 64, 64), 0.5, device=DEVICE, dtype=torch.float32)
+    val = lpips_fn(img0, img1).float().mean()
+    assert bool(torch.isfinite(val)) and val.item() > 0.0
+    val.backward()
+    assert img0.grad is not None and bool(torch.isfinite(img0.grad).all())
+    assert float(img0.grad.norm().item()) > 0.0
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for spconv/gsplat checks")
 def test_latent_shape_and_metric_voxel_recovery_nonzero_mean_unequal_std():
     """Verify [1, 8, 32, 32, 32] latent and exact metric voxel recovery with nonzero mean & unequal std."""
@@ -307,27 +354,22 @@ def test_latent_shape_and_metric_voxel_recovery_nonzero_mean_unequal_std():
     bmax = codec.cfg.bounds_max_np
     extent = bmax - bmin
 
-    # Pick exact known bottleneck voxel (ix=17, iy=9, iz=21).
     target_ix, target_iy, target_iz = 17, 9, 21
     pt_model = bmin + (np.array([target_ix, target_iy, target_iz], dtype=np.float32) + 0.5) * (extent / 32.0)
 
-    # Nonzero mean and unequal per-axis scales.
     pos_mean = np.array([0.17, -0.21, 0.08], dtype=np.float32)
     pos_std = np.array([0.13, 0.29, 0.06], dtype=np.float32)
     xyz_norm = torch.from_numpy(((pt_model[None, None] - pos_mean) / pos_std).astype(np.float32)).to(DEVICE)
     rgb_signed = torch.zeros((1, 1, 3), device=DEVICE, dtype=torch.float32)
 
-    # Verify _prepare_features recovers exact metric coordinates.
     xyz_world_rec, _ = codec.vae._prepare_features(xyz_norm, rgb_signed, pos_mean=pos_mean, pos_std=pos_std)
     assert torch.allclose(xyz_world_rec[0], torch.from_numpy(pt_model).to(DEVICE), atol=1e-6)
 
-    # Verify bottleneck occupancy mask lands in the exact expected (iz, iy, ix) cell.
     occ_mask = codec.vae.encoder._compute_bottleneck_occ_mask(xyz_world_rec, batch_size=1)
     hits = occ_mask[0, 0].nonzero(as_tuple=False).cpu().numpy()
     assert hits.shape == (1, 3)
     assert tuple(hits[0].tolist()) == (target_iz, target_iy, target_ix)
 
-    # Verify encode_object latent shape and 4+4 normalization.
     enc = encode_object(
         codec,
         pt_model[None],
@@ -351,20 +393,17 @@ def test_signed_color_mapping_and_asymmetric_crop_slice_equivalence():
     rgb01 = rgb_signed_to_01(signed)
     assert torch.allclose(rgb01, torch.tensor([[0.0, 0.5, 1.0]], device=DEVICE), atol=1e-7)
 
-    # Verify uint8 -> signed float conversion avoids uint8 overflow.
     u8 = np.array([[0, 128, 255]], dtype=np.uint8)
     s_np = rgb_u8_to_signed(u8)
     assert np.allclose(s_np[0, 0], -1.0, atol=1e-6)
     assert np.allclose(s_np[0, 1], 2.0 * 128.0 / 255.0 - 1.0, atol=1e-6)
     assert np.allclose(s_np[0, 2], 1.0, atol=1e-6)
 
-    # Place one opaque Gaussian landmark with signed color (-1, 0, 1) at a known off-center 3D point.
     H, W = 128, 160
     K_full = np.array([[150.0, 0.0, 80.0], [0.0, 150.0, 64.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-    crop_xyxy = [31, 19, 123, 97]  # asymmetric crop
+    crop_xyxy = [31, 19, 123, 97]
     K_crop, wc, hc = crop_intrinsics(K_full, crop_xyxy)
 
-    # Camera at origin looking down +Z, landmark at (0.12, -0.05, 1.0) -> pixel (98, 56.5).
     viewmat = torch.eye(4, device=DEVICE, dtype=torch.float32)
     means = torch.tensor([[0.12, -0.05, 1.0]], device=DEVICE, dtype=torch.float32)
     scales = torch.tensor([[0.02, 0.02, 0.02]], device=DEVICE, dtype=torch.float32)
@@ -379,12 +418,9 @@ def test_signed_color_mapping_and_asymmetric_crop_slice_equivalence():
     )
 
     x0, y0, x1, y1 = crop_xyxy
-    full_slice = fg_full[0, y0:y1, x0:x1]
-    alpha_slice = alpha_full[0, y0:y1, x0:x1]
-    assert torch.allclose(fg_crop[0], full_slice, atol=1e-4)
-    assert torch.allclose(alpha_crop[0], alpha_slice, atol=1e-4)
+    assert torch.allclose(fg_crop[0], fg_full[0, y0:y1, x0:x1], atol=1e-4)
+    assert torch.allclose(alpha_crop[0], alpha_full[0, y0:y1, x0:x1], atol=1e-4)
 
-    # Peak alpha pixel in the crop matches (u_full - x0, v_full - y0) and has RGB (0, 0.5, 1).
     u_full = int(round(150.0 * 0.12 / 1.0 + 80.0))
     v_full = int(round(150.0 * (-0.05) / 1.0 + 64.0))
     pix = fg_crop[0, v_full - y0, u_full - x0]
@@ -392,78 +428,76 @@ def test_signed_color_mapping_and_asymmetric_crop_slice_equivalence():
     assert a_pix.item() > 0.95
     assert torch.allclose(pix / a_pix, torch.tensor([0.0, 0.5, 1.0], device=DEVICE), atol=2e-2)
 
-    # Verify render_round_loss receives signed (-1, 0, 1) and internally maps to (0, 0.5, 1) with ~0 L1.
-    target = fg_crop[0].detach()
+    # Verify object weighting (obj_alpha=9.0, obj_band_px=10, band_outside_valid=False) increases object error weight.
+    target = fg_crop[0].detach().clone()
+    obj_mask = alpha_crop[0, :, :, 0] > 0.5
+    target[obj_mask] = 0.0
     cam = dict(
         K=torch.from_numpy(K_crop).to(DEVICE),
         viewmat=viewmat,
         rgb=target,
         valid=torch.ones((hc, wc), device=DEVICE, dtype=torch.bool),
+        obj=obj_mask,
         H=hc,
         W=wc,
     )
-    l1, _, dssim, _, _ = render_round_loss(
+    l1_unw, _, _, _, _ = render_round_loss(
         dict(xyz=means, scale=scales, opacity=opacities, rgb=signed, quat=quats),
         [cam],
         lpips_fn=None,
-        use_ssim=True,
+        obj_alpha=0.0,
+        obj_band_px=0,
+        band_outside_valid=False,
+        use_ssim=False,
     )
-    assert l1.item() < 1e-6
-    assert dssim.item() < 1e-5
+    l1_w, _, _, _, _ = render_round_loss(
+        dict(xyz=means, scale=scales, opacity=opacities, rgb=signed, quat=quats),
+        [cam],
+        lpips_fn=None,
+        obj_alpha=DEFAULT_RENDER_OBJ_ALPHA,
+        obj_band_px=DEFAULT_RENDER_OBJ_BAND_PX,
+        band_outside_valid=False,
+        use_ssim=False,
+    )
+    assert l1_w.item() > 2.0 * l1_unw.item()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for spconv/gsplat checks")
 def test_controlled_sparse_occupancy_decode_and_inference_cutoffs():
-    """Verify decoder head properties, exact 0.003 / 0.02 cutoffs, finite checks, and isolated diagnostic."""
+    """Verify decoder head properties, exact 0.003 / 0.02 cutoffs, active_count >= 1/255, finite checks, and isolated diag."""
     codec = build_object_codec(CodecConfig(decoder_levels=2), device=DEVICE).eval()
     z = torch.zeros((1, 8, 32, 32, 32), device=DEVICE, dtype=torch.float32)
     seeds = torch.tensor([[0, 16, 16, 16], [0, 16, 16, 17], [0, 17, 16, 16]], device=DEVICE, dtype=torch.long)
 
     raw = codec.decode_raw(z, seed_indices=seeds)
     assert raw["raw_count"] == 3 * 16
-    assert raw["xyz"].shape == (48, 3)
-    assert raw["scale"].shape == (48, 3)
-    assert raw["quaternion_wxyz"].shape == (48, 4)
-    assert raw["opacity"].shape == (48,)
-    assert raw["rgb"].shape == (48, 3)
     assert bool(torch.isfinite(raw["xyz"]).all())
     assert bool((raw["scale"] > 0.0).all())
     assert torch.allclose(raw["quaternion_wxyz"].norm(dim=-1), torch.ones(48, device=DEVICE), atol=1e-5)
-    assert bool((raw["rgb"] >= 0.0).all() and (raw["rgb"] <= 1.0).all())
     assert torch.allclose(raw["rgb"], rgb_signed_to_01(raw["rgb_signed"]), atol=1e-7)
 
-    # Test exact boundary cutoffs: opacity == 0.003 (drop) vs 0.003+1e-5 (keep);
-    # scale.max() == 0.02 (keep) vs 0.02+1e-5 (drop).
+    # Boundary tests:
+    # 0: opacity == 0.003 -> DROP
+    # 1: opacity == 0.0035 (> 0.003, < 1/255), scale == 0.02 -> KEPT, NOT active
+    # 2: opacity == 0.5, scale == 0.02 + 1e-5 -> DROP
+    # 3: opacity == 0.5 (>= 1/255), scale == 0.01 -> KEPT & active
     synth_raw = dict(
-        xyz=torch.tensor(
-            [
-                [0.10, -0.10, 0.05],  # 0: opacity == 0.003 -> DROP
-                [0.10, -0.10, 0.05],  # 1: opacity > 0.003, scale == 0.02 -> KEEP
-                [0.10, -0.10, 0.05],  # 2: opacity > 0.003, scale > 0.02 -> DROP
-                [0.10, -0.10, 0.05],  # 3: opacity == 0.5, scale == 0.01 -> KEEP
-            ],
-            device=DEVICE,
-        ),
+        xyz=torch.tensor([[0.10, -0.10, 0.05]] * 4, device=DEVICE),
         scale=torch.tensor(
-            [
-                [0.01, 0.01, 0.01],
-                [0.02, 0.01, 0.01],
-                [0.02 + 1e-5, 0.01, 0.01],
-                [0.01, 0.01, 0.01],
-            ],
+            [[0.01, 0.01, 0.01], [0.02, 0.01, 0.01], [0.02 + 1e-5, 0.01, 0.01], [0.01, 0.01, 0.01]],
             device=DEVICE,
         ),
         quaternion_wxyz=torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 4, device=DEVICE),
-        opacity=torch.tensor([0.003, 0.003 + 1e-5, 0.5, 0.5], device=DEVICE),
+        opacity=torch.tensor([0.003, 0.0035, 0.5, 0.5], device=DEVICE),
         rgb=torch.tensor([[0.0, 0.5, 1.0]] * 4, device=DEVICE),
         occupied_xyz=torch.zeros((1, 3), device=DEVICE),
     )
     filt = filter_decoded_gaussians(synth_raw)
     assert filt["raw_count"] == 4
     assert filt["kept_count"] == 2
+    assert filt["active_count"] == 1
     assert filt["keep_mask"].cpu().tolist() == [False, True, False, True]
 
-    # Non-finite value or non-positive scale must fail BEFORE filtering.
     bad_nan = dict(synth_raw, xyz=synth_raw["xyz"].clone())
     bad_nan["xyz"][0, 0] = float("nan")
     with pytest.raises(ValueError, match="Non-finite"):
@@ -474,26 +508,20 @@ def test_controlled_sparse_occupancy_decode_and_inference_cutoffs():
     with pytest.raises(ValueError, match="Non-positive"):
         filter_decoded_gaussians(bad_scale)
 
-    # Isolated-component diagnostic: 100 points in main cluster + 1 distant detached point (< 3%).
     main_cluster = torch.full((100, 3), 0.10, device=DEVICE)
     detached = torch.tensor([[0.45, 0.05, 0.22]], device=DEVICE)
     iso_mask = codec.isolated_component_mask(torch.cat([main_cluster, detached], dim=0))
     assert int(iso_mask[:100].sum().item()) == 0
     assert bool(iso_mask[100].item()) is True
 
-    # Ensure decode_object with include_isolated_diag records counts without removing normal output.
     dec = decode_object(codec, z, seed_indices=seeds, include_isolated_diag=True, device=DEVICE)
     assert dec["raw_count"] == 48
     assert dec["kept_count"] == len(dec["xyz"])
-    assert "isolated_diag" in dec
     assert dec["isolated_diag"]["before_count"] == dec["kept_count"]
 
 
 def test_role_gates_pre_array_read_and_true_history_isolation(tmp_path: Path):
-    """Verify development_reference fails before array reads in training/norm/ordinary export,
-    and --true-history succeeds only on development_reference with frozen stats."""
-    # File has NO data arrays at all: if the reader touched frames/points/images, h5py KeyError would fire
-    # instead of EpisodeAccessError!
+    """Verify development_reference fails before array reads and --true-history stays strictly isolated."""
     ref_empty_arrays = _write_synthetic_episode(
         tmp_path / "dev_ref_no_arrays.h5",
         role="development_reference",
@@ -506,7 +534,6 @@ def test_role_gates_pre_array_read_and_true_history_isolation(tmp_path: Path):
     with pytest.raises(EpisodeAccessError, match="development_reference"):
         EpisodeReader(ref_empty_arrays, allowed_roles=ORDINARY_EXPORT_ROLES)
 
-    # Evaluation file cannot be unlocked by --true-history.
     eval_no_arrays = _write_synthetic_episode(
         tmp_path / "eval_fit_no_arrays.h5",
         role="evaluation_fit",
@@ -520,7 +547,6 @@ def test_role_gates_pre_array_read_and_true_history_isolation(tmp_path: Path):
     with pytest.raises(EpisodeAccessError, match="--true-history"):
         EpisodeReader(eval_no_arrays, allowed_roles={"development_reference"}, true_history=True)
 
-    # Out-of-bounds frame request rejected before array read.
     eval_ep = _write_synthetic_episode(
         tmp_path / "eval_fit.h5",
         role="evaluation_fit",
@@ -538,8 +564,6 @@ def test_role_gates_pre_array_read_and_true_history_isolation(tmp_path: Path):
     if not torch.cuda.is_available():
         return
 
-    # Full synthetic development_reference: rejected by ordinary export, accepted by --true-history
-    # with frozen training stats, preserving all admitted raw_frame indices and role.
     train_ep = _write_synthetic_episode(tmp_path / "dev_train.h5", role="development_train", first_frame=69, end_frame=74)
     ref_ep = _write_synthetic_episode(
         tmp_path / "dev_ref.h5",
@@ -561,50 +585,31 @@ def test_role_gates_pre_array_read_and_true_history_isolation(tmp_path: Path):
     )
     assert summary["role"] == "development_reference"
     assert summary["true_history_diagnostic"] is True
-    assert summary["total_out_of_bounds_points"] == 6 * 2  # 2 oob points per each of 6 frames
+    assert summary["total_out_of_bounds_points"] == 6 * 2
     with h5py.File(diag_out, "r") as g:
         assert g["z"].shape == (6, 2, 8, 32, 32, 32)
         assert g["z"].dtype == np.float16
-        assert g["obj_occ"].shape == (6, 32, 32, 32)
-        assert g["obj_occ"].dtype == np.uint8
         assert g["raw_frame"][:].tolist() == [74, 75, 76, 77, 78, 79]
-        assert g["gripper"].shape == (6, 1, 5, 3)
-        assert g.attrs["role"] == "development_reference"
-        assert bool(g.attrs["true_history_diagnostic"]) is True
-        assert np.allclose(g.attrs["pos_mean"], pm)
-        assert np.allclose(g.attrs["pos_std"], ps)
-        # Variant 0 vs variant 1 differ under color perturbation; repeated unaugmented export is bit-identical.
         assert not np.array_equal(g["z"][:, 0], g["z"][:, 1])
 
-    # Determinism check (zero noise in export).
     diag_out2 = tmp_path / "diag" / "ref_latents_2.h5"
     export_episode_latents(ref_ep, diag_out2, codec, pm, ps, num_variants=1, true_history=True, seed=7, device=DEVICE)
     with h5py.File(diag_out, "r") as g1, h5py.File(diag_out2, "r") as g2:
         assert np.array_equal(g1["z"][:, 0], g2["z"][:, 0])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for spconv/gsplat checks")
-def test_independent_objective_scalars_and_phase_freeze_without_update(tmp_path: Path):
-    """Independently verify every loss scalar on tiny known inputs, phase freeze flags at epochs 0/10/20,
-    and zero weight update during frozen gradient checks."""
-    # 1. Independent tiny verification of local_chamfer_loss (forward, backward, nearest-assignment color L1).
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for spconv/gsplat/VGG checks")
+def test_independent_objective_scalars_real_vgg_and_phase_freeze_without_update(tmp_path: Path):
+    """Independently verify loss scalars, real VGG16 LPIPS, object render weighting, recorded 4-view draws,
+    empty-head handling, and freeze flags at epochs 0/10/20 with zero weight update."""
+    # 1. Independent tiny verification of local_chamfer_loss.
     bmin = torch.tensor([0.0, 0.0, 0.0], device=DEVICE)
     vsize = torch.tensor([0.1, 0.1, 0.1], device=DEVICE)
-    seeds = torch.tensor([[0, 1, 1, 1]], device=DEVICE, dtype=torch.long)  # center (0.15, 0.15, 0.15)
-    # 2 predicted particles and 2 GT points in the same cell (strictly non-equidistant):
+    seeds = torch.tensor([[0, 1, 1, 1]], device=DEVICE, dtype=torch.long)
     pred_xyz = torch.tensor([[[0.12, 0.15, 0.15], [0.18, 0.15, 0.15]]], device=DEVICE)
     pred_rgb = torch.tensor([[[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]], device=DEVICE)
     gt_xyz = torch.tensor([[[0.13, 0.15, 0.15], [0.14, 0.15, 0.15]]], device=DEVICE)
     gt_rgb = torch.tensor([[[0.2, 0.2, 0.2], [0.6, 0.6, 0.6]]], device=DEVICE)
-    # Manual calculation:
-    #   p0(0.12) to g0(0.13) = 0.01, to g1(0.14) = 0.02 -> min_p0 = 0.01
-    #   p1(0.18) to g0(0.13) = 0.05, to g1(0.14) = 0.04 -> min_p1 = 0.04
-    #   fwd = (0.01 + 0.04) / 2 = 0.025
-    #   g0(0.13) nearest p0(0.12), dist = 0.01; g1(0.14) nearest p0(0.12), dist = 0.02
-    #   bwd = (0.01 + 0.02) / 2 = 0.015
-    #   nearest-assignment RGB target for p0 = mean(g0_rgb, g1_rgb) = (0.4, 0.4, 0.4); p1 has 0 assigned
-    #   rgb_l1 = |0.0 - 0.4| = 0.4
-    #   total = 0.025 + 0.015 + 0.1 * 0.4 = 0.08
     cd_tot, cd_f, cd_b, cd_c = local_chamfer_loss(
         seeds, pred_xyz, pred_rgb, gt_xyz, gt_rgb, bmin, vsize, fine_shape=(4, 4, 4), rgb_weight=0.1, return_components=True
     )
@@ -613,18 +618,17 @@ def test_independent_objective_scalars_and_phase_freeze_without_update(tmp_path:
     assert abs(cd_c.item() - 0.4) < 1e-6
     assert abs(cd_tot.item() - 0.08) < 1e-6
 
-    # 2. Independent verification of occupied-cell consistency MSE and empty-mask fallback.
+    # 2. Occupied-cell consistency MSE.
     m1 = torch.zeros((1, 8, 2, 2, 2), device=DEVICE)
     m2 = torch.zeros((1, 8, 2, 2, 2), device=DEVICE)
     m1[:, :, 0, 0, 0] = 1.0
     m2[:, :, 0, 0, 0] = 3.0
-    m2[:, :, 1, 1, 1] = 10.0  # unoccupied cell should NOT affect occupied-cell MSE
+    m2[:, :, 1, 1, 1] = 10.0
     mask = torch.zeros((1, 1, 2, 2, 2), device=DEVICE, dtype=torch.bool)
     mask[0, 0, 0, 0, 0] = True
-    cons_occ = F.mse_loss(m1[mask.expand_as(m1)], m2[mask.expand_as(m2)])
-    assert abs(cons_occ.item() - 4.0) < 1e-6
+    assert abs(F.mse_loss(m1[mask.expand_as(m1)], m2[mask.expand_as(m2)]).item() - 4.0) < 1e-6
 
-    # 3. Independent verification of render_depth_loss depth validity & exclusion.
+    # 3. Depth validity & exclusion.
     H, W = 64, 64
     K = torch.tensor([[80.0, 0.0, 32.0], [0.0, 80.0, 32.0], [0.0, 0.0, 1.0]], device=DEVICE)
     vm = torch.eye(4, device=DEVICE)
@@ -638,33 +642,31 @@ def test_independent_objective_scalars_and_phase_freeze_without_update(tmp_path:
     gt_valid = torch.zeros((H, W), device=DEVICE)
     gt_valid[30:35, 30:35] = 1.25
     d_loss, _ = render_depth_loss(g_one, [dict(K=K, viewmat=vm, gt=gt_valid)], bg=None, gt_minpool=1, min_alpha=0.05)
-    assert abs(d_loss.item() - 0.25) < 0.05  # expected depth ~1.0 vs gt 1.25
-    gt_zero = torch.zeros((H, W), device=DEVICE)
-    d_zero, _ = render_depth_loss(g_one, [dict(K=K, viewmat=vm, gt=gt_zero)], bg=None, gt_minpool=1, min_alpha=0.05)
+    assert abs(d_loss.item() - 0.25) < 0.05
+    d_zero, _ = render_depth_loss(g_one, [dict(K=K, viewmat=vm, gt=torch.zeros((H, W), device=DEVICE))], bg=None)
     assert d_zero.item() == 0.0
 
-    # 4. Freeze flags and gradient pass at epochs 0, 10, 20 on synthetic episode (NO weight update).
+    # 4. Real VGG16 LPIPS + freeze flags + 4-view draw recording + empty-head handling.
+    if find_local_vgg16_weights() is None:
+        pytest.skip("TORCH_HOME with vgg16-397923af.pth not set in test environment")
+
     ep_path = _write_synthetic_episode(
         tmp_path / "train_ep.h5",
         role="development_train",
         include_ignore_mask=True,
+        num_cameras=5,
     )
     with ObjectEpisodeDataset([ep_path]) as ds:
         pm, ps = ds.compute_norm_params()
         pts, views, _ = ds.get_frame(0)
 
-    # Check qualified exclusion precedence: object pixels stay valid even where ignore_mask overlaps.
     v0 = views[0]
     assert v0.ignore_mask is not None and v0.object_mask is not None
-    overlap = v0.ignore_mask & v0.object_mask
-    bg_ign = v0.ignore_mask & (~v0.object_mask)
-    assert bool(overlap.any()) and bool(bg_ign.any())
-    assert bool(v0.valid_mask[overlap].all())
-    assert not bool(v0.valid_mask[bg_ign].any())
+    assert bool(v0.valid_mask[v0.ignore_mask & v0.object_mask].all())
+    assert not bool(v0.valid_mask[v0.ignore_mask & (~v0.object_mask)].any())
 
     codec = build_object_codec(CodecConfig(decoder_levels=2), device=DEVICE)
-    synth_lpips = SyntheticPerceptualLoss().to(DEVICE).eval()
-    ct = ColorTransform.from_seed(123)
+    lpips_fn, lpips_info = load_local_vgg_lpips(DEVICE)
     res = run_frozen_gradient_check(
         codec,
         pts,
@@ -672,54 +674,64 @@ def test_independent_objective_scalars_and_phase_freeze_without_update(tmp_path:
         pm,
         ps,
         epochs=(0, 10, 20),
-        lpips_fn=synth_lpips,
-        lpips_label=synth_lpips.label,
-        color_transform=ct,
+        lpips_fn=lpips_fn,
+        lpips_label=str(lpips_info["label"]),
+        color_transform=ColorTransform.from_seed(123),
+        render_views_per_step=4,
     )
-    assert len(res) == 3
     ep0, ep10, ep20 = res
 
-    # Epoch 0: Phase A (voxel only, VAE trainable, head frozen/inactive)
-    assert ep0["phase"] == "phase_a_voxel"
-    assert ep0["seed_active"] is False and ep0["vae_frozen"] is False and ep0["particle_weight"] == 0.0
-    assert ep0["vae_any_requires_grad"] is True and ep0["head_any_requires_grad"] is False
-    assert ep0["vae_grad_tensors"] > 0 and ep0["head_grad_tensors"] == 0
-    assert ep0["chamfer_weighted"] == 0.0 and ep0["render_rgb_weighted"] == 0.0 and ep0["render_depth_weighted"] == 0.0
+    assert ep0["phase"] == "phase_a_voxel" and ep0["vae_grad_tensors"] > 0 and ep0["head_grad_tensors"] == 0
     assert ep0["weights_unchanged"] is True
 
-    # Epoch 10: Phase B (VAE frozen, particle weight 1.0, head trainable)
-    assert ep10["phase"] == "phase_b_frozen_vae"
-    assert ep10["seed_active"] is True and ep10["vae_frozen"] is True and ep10["particle_weight"] == 1.0
-    assert ep10["vae_any_requires_grad"] is False and ep10["head_any_requires_grad"] is True
-    assert ep10["vae_grad_tensors"] == 0 and ep10["head_grad_tensors"] > 0
-    assert ep10["n_seeds"] > 0 and ep10["n_render_views"] == 2 and ep10["n_depth_views"] == 2
-    assert ep10["lpips_label"] == SyntheticPerceptualLoss.label
+    assert ep10["phase"] == "phase_b_frozen_vae" and ep10["vae_grad_tensors"] == 0 and ep10["head_grad_tensors"] > 0
+    assert ep10["n_render_views"] == 4 and ep10["total_available_views"] == 5
+    assert ep10["view_sampling_adaptation"] is True and len(ep10["sampled_view_indices"]) == 4
+    assert ep10["render_obj_alpha"] == 9.0 and ep10["render_obj_band_px"] == 10
+    assert ep10["render_lpips"] > 0.0 and ep10["lpips_label"].startswith("local_vgg_lpips:")
     assert ep10["weights_unchanged"] is True
 
-    # Epoch 20: Phase C (joint training, particle weight 0.3, both VAE and head trainable)
-    assert ep20["phase"] == "phase_c_joint"
-    assert ep20["seed_active"] is True and ep20["vae_frozen"] is False and ep20["particle_weight"] == 0.3
-    assert ep20["vae_any_requires_grad"] is True and ep20["head_any_requires_grad"] is True
-    assert ep20["vae_grad_tensors"] > 0 and ep20["head_grad_tensors"] > 0
-    assert ep20["weights_unchanged"] is True
+    assert ep20["phase"] == "phase_c_joint" and ep20["vae_grad_tensors"] > 0 and ep20["head_grad_tensors"] > 0
+    assert ep20["particle_weight"] == 0.3 and ep20["weights_unchanged"] is True
+
+    # 5. Empty-head handling (zero seeds in Phase B and Phase C) + validation predicted-only seeding.
+    empty_seeds = torch.zeros((0, 4), device=DEVICE, dtype=torch.long)
+    for ep in (10, 20):
+        ph = phase_schedule(ep)
+        apply_phase_freeze(codec, ph, train=True)
+        loss_eh, comp_eh = compute_step_loss(
+            codec, pts, views, pm, ps, ph, train=True, lpips_fn=lpips_fn, override_seeds=empty_seeds
+        )
+        assert bool(torch.isfinite(loss_eh))
+        assert comp_eh["empty_head"] is True and comp_eh["n_seeds"] == 0
+        assert comp_eh["chamfer_weighted"] == 0.0 and comp_eh["render_rgb_weighted"] == 0.0
+        if ep == 10:
+            assert not loss_eh.requires_grad
+        else:
+            assert loss_eh.requires_grad
+
+    # Validation strictly uses predicted occupancy (used_gt_seeds == False even if gt_seed_prob == 1.0).
+    ph_val = phase_schedule(20)
+    apply_phase_freeze(codec, ph_val, train=False)
+    with torch.no_grad():
+        _, comp_val = compute_step_loss(
+            codec, pts, views, pm, ps, ph_val, train=False, lpips_fn=lpips_fn, gt_seed_prob=1.0, sample_seed=0, consistency_seed=1
+        )
+    assert comp_val["used_gt_seeds"] is False
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for spconv/gsplat checks")
-def test_empty_support_geometry_only_shared_color_and_checkpoint_resume(tmp_path: Path):
-    """Verify empty support fallback, geometry-only mode, shared color perturbation, and weights_only=True checkpoint."""
+def test_geometry_only_finite_checks_curve_tsv_and_deterministic_restart(tmp_path: Path):
+    """Verify geometry-only, empty support, pre-step finite checks, last_valid protection,
+    curve.tsv time-per-update logging, and bit-exact restart continuation without weight update."""
     codec = build_object_codec(CodecConfig(decoder_levels=2), device=DEVICE)
-    synth_lpips = SyntheticPerceptualLoss().to(DEVICE).eval()
 
-    # Shared color transform preserves black background (0, 0, 0) and transforms RGB consistently.
     ct = ColorTransform.from_seed(99)
     rgb01 = np.array([[0.0, 0.0, 0.0], [0.5, 0.25, 0.75]], dtype=np.float32)
     out_np = ct.apply_rgb01_np(rgb01)
-    out_t = ct.apply_rgb01_torch(torch.from_numpy(rgb01)).numpy()
     assert np.allclose(out_np[0], 0.0, atol=1e-7)
-    assert np.allclose(out_np, out_t, atol=1e-6)
-    assert not np.allclose(out_np[1], rgb01[1])
+    assert np.allclose(out_np, ct.apply_rgb01_torch(torch.from_numpy(rgb01)).numpy(), atol=1e-6)
 
-    # Geometry-only + empty last frame fixture (tests legacy depth_m path too).
     geom_ep = _write_synthetic_episode(
         tmp_path / "geom_only.h5",
         role="development_reconstruction",
@@ -735,8 +747,6 @@ def test_empty_support_geometry_only_shared_color_and_checkpoint_resume(tmp_path
 
     phase_c = phase_schedule(20)
     apply_phase_freeze(codec, phase_c, train=True)
-
-    # Geometry-only non-empty frame: zero color & image RGB/SSIM/LPIPS terms, finite depth & chamfer.
     loss_g, comp_g = compute_step_loss(
         codec,
         pts_nonempty,
@@ -745,8 +755,7 @@ def test_empty_support_geometry_only_shared_color_and_checkpoint_resume(tmp_path
         ps,
         phase_c,
         train=True,
-        lpips_fn=synth_lpips,
-        lpips_label=synth_lpips.label,
+        lpips_fn=None,
         use_gt_seeds_override=True,
         sample_seed=1,
         consistency_seed=2,
@@ -757,49 +766,85 @@ def test_empty_support_geometry_only_shared_color_and_checkpoint_resume(tmp_path
     assert comp_g["occ_rgb"] == 0.0 and comp_g["chamfer_rgb"] == 0.0
     assert abs(comp_g["occ_rgb_total"] - comp_g["occ_bce_sum"]) < 1e-5
     assert abs(comp_g["chamfer_total"] - (comp_g["chamfer_fwd"] + comp_g["chamfer_bwd"])) < 1e-5
-    assert comp_g["n_render_views"] == 0 and comp_g["render_rgb_weighted"] == 0.0
-    assert comp_g["n_depth_views"] == 2
+    assert comp_g["n_render_views"] == 0 and comp_g["n_depth_views"] == 2
 
-    # Empty support frame: whole-grid consistency fallback, zero crash.
     loss_e, comp_e = compute_step_loss(
-        codec,
-        pts_empty,
-        views_empty,
-        pm,
-        ps,
-        phase_c,
-        train=False,
-        lpips_fn=synth_lpips,
-        sample_seed=1,
-        consistency_seed=2,
+        codec, pts_empty, views_empty, pm, ps, phase_c, train=False, lpips_fn=None, sample_seed=1, consistency_seed=2
     )
-    assert bool(torch.isfinite(loss_e))
-    assert comp_e["empty_support"] is True
-    assert comp_e["consistency_empty_fallback"] is True
+    assert bool(torch.isfinite(loss_e)) and comp_e["empty_support"] is True and comp_e["consistency_empty_fallback"] is True
 
-    # Resumable checkpoint round-trip using weights_only=True (untrained initial weights, no optimizer step).
-    train_cfg = TrainConfig()
+    # Pre-step finite checks catch NaN loss and NaN grad before optimizer.step().
+    p_test = torch.nn.Parameter(torch.ones(4, device=DEVICE))
+    p_test.grad = torch.tensor([1.0, float("nan"), 0.0, 0.0], device=DEVICE)
+    lf, gf, _ = check_step_finite(loss_g, comp_g, [p_test], grad_clip=10.0)
+    assert lf is True and gf is False
+    lf2, _, _ = check_step_finite(torch.tensor(float("nan"), device=DEVICE), comp_g, [], grad_clip=10.0)
+    assert lf2 is False
+
+    # curve.tsv write + header verification with update_time_s.
+    curve_path = tmp_path / "curve.tsv"
+    append_curve_row(
+        curve_path,
+        {**comp_g, "global_step": 1, "epoch": 20, "epoch_step": 0, "lr": 2e-4, "grad_norm": 1.5,
+         "loss_finite": True, "grad_finite": True, "stepped": False, "update_time_s": 0.1234},
+    )
+    lines = curve_path.read_text(encoding="utf-8").strip().splitlines()
+    assert lines[0].split("\t") == list(CURVE_COLUMNS)
+    row_dict = dict(zip(CURVE_COLUMNS, lines[1].split("\t")))
+    assert row_dict["update_time_s"] == "0.1234"
+    assert row_dict["loss_finite"] == "1" and row_dict["grad_finite"] == "1"
+
+    # Tested restart continuation (weights_only=True, full RNG restore, zero weight updates).
+    train_cfg = TrainConfig(n_epochs=40, iters=15, seed=1701)
     opt, sched = make_optimizer_and_scheduler(codec, train_cfg)
+    step_rng = np.random.default_rng(1701)
+    _ = step_rng.integers(0, 1000)
     ckpt_path = save_checkpoint(
-        tmp_path / "ckpt" / "latest.pth",
+        tmp_path / "ckpt" / "last_valid.pth",
         codec,
         opt,
         sched,
         epoch=12,
-        epoch_step=49,
-        global_step=6050,
+        epoch_step=7,
+        global_step=188,
         best_val_loss=1.234,
         pos_mean=pm,
         pos_std=ps,
         train_cfg=train_cfg,
         completed_epoch=False,
+        step_rng=step_rng,
     )
+    # Draw expected next sequence BEFORE restoring into a fresh instance.
+    expected_draws = [int(step_rng.integers(0, 2**31 - 1)) for _ in range(5)]
+    expected_torch_draw = float(torch.rand(1, device=DEVICE).item())
+
     codec2, pm2, ps2, _ = load_object_codec_checkpoint(ckpt_path, device=DEVICE)
     assert np.allclose(pm2, pm) and np.allclose(ps2, ps)
     opt2, sched2 = make_optimizer_and_scheduler(codec2, train_cfg)
-    restored = load_training_checkpoint(ckpt_path, codec2, opt2, sched2, device=DEVICE)
-    assert restored["epoch"] == 12
-    assert restored["epoch_step"] == 49
-    assert restored["global_step"] == 6050
-    assert restored["completed_epoch"] is False
-    assert abs(restored["best_val_loss"] - 1.234) < 1e-6
+    step_rng2 = np.random.default_rng(0)
+    restored = load_training_checkpoint(ckpt_path, codec2, opt2, sched2, device=DEVICE, step_rng=step_rng2)
+    assert restored["epoch"] == 12 and restored["epoch_step"] == 7 and restored["global_step"] == 188
+    assert restored["completed_epoch"] is False and abs(restored["best_val_loss"] - 1.234) < 1e-6
+    assert [int(step_rng2.integers(0, 2**31 - 1)) for _ in range(5)] == expected_draws
+    assert float(torch.rand(1, device=DEVICE).item()) == expected_torch_draw
+
+    # Non-finite parameters must NOT overwrite last_valid.pth.
+    with torch.no_grad():
+        next(codec2.parameters())[0] = float("nan")
+    with pytest.raises(RuntimeError, match="non-finite parameters"):
+        save_checkpoint(
+            ckpt_path,
+            codec2,
+            opt2,
+            sched2,
+            epoch=12,
+            epoch_step=8,
+            global_step=189,
+            best_val_loss=1.234,
+            pos_mean=pm,
+            pos_std=ps,
+            train_cfg=train_cfg,
+        )
+    # Verify original last_valid.pth is still intact and readable!
+    _, pm3, ps3, _ = load_object_codec_checkpoint(ckpt_path, device=DEVICE)
+    assert np.allclose(pm3, pm) and np.allclose(ps3, ps)

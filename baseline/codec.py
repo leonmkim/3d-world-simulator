@@ -509,14 +509,17 @@ def filter_decoded_gaussians(
 
     kept_idx = torch.nonzero(keep, as_tuple=False).squeeze(1)
     kept_count = int(kept_idx.shape[0])
+    kept_opacity = opacity.index_select(0, kept_idx) if kept_count else opacity[:0]
+    active_count = int((kept_opacity >= (1.0 / 255.0)).sum().item()) if kept_count else 0
     return dict(
         xyz=xyz.index_select(0, kept_idx) if kept_count else xyz[:0],
         scale=scale.index_select(0, kept_idx) if kept_count else scale[:0],
         quaternion_wxyz=quat.index_select(0, kept_idx) if kept_count else quat[:0],
-        opacity=opacity.index_select(0, kept_idx) if kept_count else opacity[:0],
+        opacity=kept_opacity,
         rgb=rgb.index_select(0, kept_idx) if kept_count else rgb[:0],
         raw_count=raw_count,
         kept_count=kept_count,
+        active_count=active_count,
         keep_mask=keep,
         occupied_xyz=raw["occupied_xyz"],
         empty=(kept_count == 0),
@@ -651,17 +654,20 @@ def decode_object(
     if apply_filter:
         out = filter_decoded_gaussians(raw, max_scale_m=max_scale_m, min_opacity=min_opacity)
     else:
+        raw_count = raw["raw_count"]
+        active_count = int((raw["opacity"] >= (1.0 / 255.0)).sum().item()) if raw_count else 0
         out = dict(
             xyz=raw["xyz"],
             scale=raw["scale"],
             quaternion_wxyz=raw["quaternion_wxyz"],
             opacity=raw["opacity"],
             rgb=raw["rgb"],
-            raw_count=raw["raw_count"],
-            kept_count=raw["raw_count"],
-            keep_mask=torch.ones((raw["raw_count"],), device=dev, dtype=torch.bool),
+            raw_count=raw_count,
+            kept_count=raw_count,
+            active_count=active_count,
+            keep_mask=torch.ones((raw_count,), device=dev, dtype=torch.bool),
             occupied_xyz=raw["occupied_xyz"],
-            empty=(raw["raw_count"] == 0),
+            empty=(raw_count == 0),
         )
     if include_isolated_diag:
         iso = codec.isolated_component_mask(out["xyz"])
