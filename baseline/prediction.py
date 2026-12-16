@@ -107,6 +107,20 @@ class PredictionMetadata:
     def __post_init__(self) -> None:
         if self.stop_frame is None:
             object.__setattr__(self, "stop_frame", int(self.end_frame))
+        s = int(self.first_frame)
+        b = int(self.split_frame)
+        e = int(self.end_frame)
+        stop = int(self.stop_frame)
+        if s < 0 or not (s < b <= e):
+            raise ValueError(
+                f"Prediction interval must satisfy 0 <= first_frame < split_frame <= end_frame, got {s}, {b}, {e}."
+            )
+        min_seed = 1 if self.start_rule == "one_frame_repeat_5" else 5
+        if not (s + min_seed <= stop <= e):
+            raise ValueError(
+                f"Prediction stop_frame must satisfy first_frame + {min_seed} ({s + min_seed}) "
+                f"<= stop_frame <= end_frame ({e}), got {stop}."
+            )
 
     @property
     def effective_stop_frame(self) -> int:

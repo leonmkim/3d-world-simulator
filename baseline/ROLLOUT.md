@@ -56,25 +56,28 @@ closed threshold `lo + 0.15 * (hi - lo)`, `EDGE_FRAMES = 3` -> 7-frame binary er
 zero border, `MIN_FRAMES = 30`). Opening levels are always estimated on the complete
 prescribed robot stream `full_gripper`.
 
-- **Default order (`erosion_order="released"`, no episode exceptions):** Matches
-  `deform360/prepare.py` exactly: index `closed_full[raw_frame]`, erode once with 7 ones
-  and zero border, split on array and raw-index discontinuities, and retain runs of length
-  `>= 30`. Across the 25 Deform360 evaluation fitting prefixes, this yields **22 eligible
-  prefixes, 1,932 states, and 1,712 eleven-state starts** (`c20-05`, `c20-07`, and `c20-20`
-  yield 0 dynamics segments while all 2,344 fitting observations remain available for the
-  observation autoencoder). Across the 6 full `001-rope` development training recordings,
-  this yields **764 states and 674 starts**.
+- **Default order (`erosion_order="released"`, no episode exceptions):**
+  - On `role == "evaluation_fit"`, matches `deform360/prepare.py` on the actual fitting-prefix
+    indices: index `closed_full[raw_frame]`, erode once with 7 ones and zero border, split on
+    array and raw-index discontinuities, and keep runs `>= 30`. Across the 25 Deform360
+    evaluation fitting prefixes, this yields **22 eligible prefixes, 1,932 states, and 1,712
+    eleven-state starts** (`c20-05`, `c20-07`, and `c20-20` yield 0 dynamics segments while
+    all 2,344 fitting observations remain available for the observation autoencoder).
+  - On `role == "development_train"` (pre-selected development/external recordings and clips),
+    preserves the single full-stream erosion made before clipping accepted spans so an already
+    selected clip is never eroded a second time: the first rope clip keeps frames `69..108`
+    (**40 states, 30 starts**) and the 6 rope training recordings keep **764 states and 674
+    starts** whether exported as full recordings or accepted spans.
 - **Labelled option (`erosion_order="full_stream"`, off by default):** Erodes `closed_full`
   once on the full timeline `[0, L)` before intersecting with `raw_frame` (no episode
   exceptions). Across the 25 evaluation prefixes, this yields **23 eligible prefixes, 2,067
-  states, and 1,837 starts** (`c20-05` retains its 31-state run). For pre-clipped
-  development spans (such as the 40-state `001-rope/episode_3 [69, 109)` clip cut from the
-  accepted `[69, 244)` span), passing `erosion_order="full_stream"` preserves the pre-clip
-  selection without eroding a second time.
-- **Lab sustained grasps:** Lab robot fitting windows are sustained grasps without reliable
-  open/closed clusters. `select_closed_segments` reports the strict two-level result first
-  and, when the detector is undefined, keeps contiguous finite runs of length `>= 30`
-  (`lab_sustained_grasp_fallback`).
+  states, and 1,837 starts** (`c20-05` retains its 31-state run).
+- **Lab sustained grasps (Contract Update 11):** Lab robot fitting windows are independently
+  verified sustained grasps without reliable open/closed clusters. When the two-level detector
+  is undefined, `select_closed_segments` erodes each contiguous admitted valid run by 3 states
+  at both ends (`binary_erosion` with 7 ones and zero border) before selecting runs of length
+  `>= 30` (`lab_sustained_grasp_eroded`, **no uneroded fallback**): an uninterrupted 500-state
+  window yields **494 states and 484 starts**.
 - **Role isolation:** `write_segments_from_latents`, `compute_action_norm_from_segments`,
   `verify_segment_batches`, and `SeededSegmentDataset` inspect every file's `role` attribute
   before reading arrays and reject `development_reference` and any non-training role.
@@ -85,14 +88,17 @@ prescribed robot stream `full_gripper`.
   `SegmentDataset.compute_action_norm_params()` on the training population only: near-constant
   dimensions with standard deviation `< 0.02` keep standard deviation `1.0`, and the stride
   column uses mean `0.0` and standard deviation `1.0`.
-- **Seeded window sampler (`SeededSegmentDataset`):** Upstream `deform360/data.py` uses
-  `np.random.default_rng(None)` when `train=True`. Without editing `deform360/data.py`,
-  `baseline/segments.py:SeededSegmentDataset` wraps `SegmentDataset`, seeds training draws
-  deterministically from `(seed, epoch, sample_index)` using the exact released formulas,
-  and logs every drawn window (`stride`, `start`, `ref`, `enc`) to TSV.
-- **History-noise recording and finiteness monitoring:** `HistoryNoiseRecorder` draws and
-  logs training history-noise schedules (`U(0, 0.04)`) from a dedicated seeded
-  `torch.Generator` or logs constant inference labels (`0.02`) to TSV.
+- **Seeded window & noise sampler (`SeededSegmentDataset` + `SeededDynamicsBatchSampler`, Contract Updates 6 & 9):**
+  Upstream `deform360/data.py` uses `np.random.default_rng(None)` when `train=True`. Without
+  editing any released file, `build_seeded_dynamics_loader` pairs `SeededDynamicsBatchSampler`
+  (yielding `(sample_idx, epoch, batch_idx, sample_pos)` keys across deterministic reshuffled
+  passes) with `SeededSegmentDataset`. Repeated visits to the same window across a loader wrap
+  inside one epoch receive independent draws of `(stride, start, ref, variant, hist_noise_std,
+  noise_seed)` reproducible by `(seed, epoch, batch_idx, sample_pos)`, strictly independent of
+  `DataLoader` worker order, and bit-identical after a restart from `(epoch, start_batch)`.
+- **History-noise recording and finiteness monitoring:** `HistoryNoiseRecorder` applies
+  per-sample batch noise via `sample_train_from_batch` (keyed by `(seed, epoch, batch,
+  sample_pos, ar_step)`) or logs inference labels (`0.02`) to TSV.
   `check_finite_loss_and_grads` verifies finite loss and parameter gradients before an
   optimizer step.
 - **Trainer curve parsing:** `parse_trainer_log` and `write_training_curve_tsv` parse
@@ -113,10 +119,12 @@ with an explicit NumPy array/scalar allowlist for `deform360/train.py`'s saved `
 and `action_std`, never switching restricted loading off) and execute `SpatialCoarse` in
 `eval()` mode with clean history, noise label `0.02`, target label `1.0`, and unit stride.
 
-- **Explicit exclusive stop frame (Contract Update 7):** `run_open_loop_rollout`,
+- **Explicit exclusive stop frame (Contract Updates 7 & 11):** `run_open_loop_rollout`,
   `run_decoded_persistence`, and `run_true_history_rollout` accept an explicit exclusive
-  `stop_frame` (`--stop-frame` in CLI) and refuse any request at or beyond `stop_frame`
-  before executing dynamics or reading observations.
+  `stop_frame` (`--stop-frame` in CLI) alongside the roster's original `end_frame`
+  (`stop_frame <= end_frame`). The rollout accepts action rows up to `stop_frame` exclusive,
+  keeps the roster's original `end_frame` in metadata, and refuses any extra row at or beyond
+  `stop_frame` before executing dynamics or reading observations.
 - **Normal open-loop rollout (`start_rule="five_real_seed"`, `control_rule="recorded"`):**
   Accepts only a five-frame `forecast_seed` (`[s..s+4]`), prescribed controls `[s, stop_frame)`,
   a frozen model, and frozen statistics (no reference-file argument). Fixed anchor at `s`,

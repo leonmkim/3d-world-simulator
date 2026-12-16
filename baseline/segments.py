@@ -32,9 +32,10 @@ import h5py
 import numpy as np
 from scipy.ndimage import binary_erosion
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 
 from deform360.data import MAX_STRIDE, SegmentDataset, with_stride
+from deform360.model import N_HISTORY
 from deform360.prepare import (
     CONTACT_OFFSET,
     EDGE_FRAMES,
@@ -46,6 +47,7 @@ from deform360.prepare import (
     opening_levels,
     robot_actions,
 )
+from deform360.train import MAX_HIST_NOISE
 
 POSE_KIND_DEFORM360 = "deform360_raw"
 POSE_KIND_LAB = "lab_pad"
@@ -92,16 +94,19 @@ class SegmentationResult:
 
 @dataclass(frozen=True)
 class WindowDrawRecord:
-    """Logged random window selection draw from ``SeededSegmentDataset``."""
+    """Logged random window and noise selection draw from ``SeededSegmentDataset``."""
 
     sample_index: int
     epoch: int
+    batch_index: int
+    sample_position: int
     file_index: int
     base_start: int
     stride: int
     start: int
     ref: int
     enc: int
+    noise_seed: int
     seq_len: int
     train: bool
 
@@ -251,27 +256,33 @@ def select_closed_segments(
     full_gripper: np.ndarray | None = None,
     admitted_gripper: np.ndarray | None = None,
     case_id: str | None = None,
+    role: str | None = None,
     erosion_order: str = EROSION_ORDER_RELEASED,
     allow_lab_sustained_grasp: bool = True,
     min_frames: int = MIN_FRAMES,
     edge_frames: int = EDGE_FRAMES,
     seq_len: int = DEFAULT_SEQ_LEN,
 ) -> SegmentationResult:
-    """Select closed-gripper training runs under Contract Update 2.
+    """Select closed-gripper training runs under Contract Updates 2 and 11 and Audit C2.
 
     For ``deform360_raw``, ``full_gripper`` covering aligned indices ``0..L-1`` is required
     so opening levels are always estimated on the complete prescribed robot stream:
-    - ``erosion_order="released"`` (default): index ``closed[raw_frame]``, erode once with
-      7 ones and zero border, split on index and raw-frame discontinuities, keep runs >= 30.
-      No episode exceptions (22 evaluation prefixes, 1,932 states, 1,712 starts).
-    - ``erosion_order="full_stream"`` (labelled option, off by default): erode ``closed``
-      once on the full stream first, then index ``[raw_frame]``, split, and keep runs >= 30
-      (23 evaluation prefixes, 2,067 states, 1,837 starts). Also used to preserve a
-      pre-clipped development span without eroding it a second time.
+    - For ``role == "development_train"`` (pre-selected development/external clips and accepted
+      spans), preserves the single full-stream erosion made before clipping so an already
+      selected clip is never eroded a second time (first rope clip keeps frames 69..108 and
+      30 starts; 6 rope training recordings keep 764 states and 674 starts).
+    - For ``role == "evaluation_fit"`` (or ``role is None``):
+      - ``erosion_order="released"`` (default): index ``closed[raw_frame]``, erode once with
+        7 ones and zero border, split on index and raw-frame discontinuities, keep runs >= 30.
+        No episode exceptions (22 evaluation prefixes, 1,932 states, 1,712 starts).
+      - ``erosion_order="full_stream"`` (labelled option, off by default): erode ``closed``
+        once on the full stream first, then index ``[raw_frame]``, split, keep runs >= 30
+        (23 evaluation prefixes, 2,067 states, 1,837 starts).
 
-    For ``lab_pad``, reports the strict two-level detector result first; when ``closed_frames``
-    is undefined on sustained grasps and ``allow_lab_sustained_grasp`` is True, keeps
-    contiguous finite runs of length ``>= min_frames``.
+    For ``lab_pad`` sustained grasps (Update 11), when ``closed_frames`` is undefined and
+    ``allow_lab_sustained_grasp`` is True, erodes each contiguous valid admitted run by
+    ``edge_frames`` (3) states at both ends (no uneroded fallback) before keeping runs
+    ``>= min_frames`` (30): 494 states and 484 starts for an uninterrupted 500-state window.
     """
     if pose_kind not in VALID_POSE_KINDS:
         raise ValueError(f"Unsupported pose_kind {pose_kind!r}.")
@@ -288,6 +299,7 @@ def select_closed_segments(
 
     kernel = np.ones(2 * edge_frames + 1, dtype=bool)
     exception_applied: str | None = None
+    effective_erosion_order = erosion_order
 
     if pose_kind == POSE_KIND_DEFORM360:
         if full_gripper is None:
@@ -303,10 +315,15 @@ def select_closed_segments(
         closed = closed_frames(full_g)
         detector_defined = closed is not None
         if closed is not None:
-            if erosion_order == EROSION_ORDER_RELEASED:
-                valid_admitted = binary_erosion(closed[raw], structure=kernel, border_value=0)
-            else:
+            # C2 / Update 2: development clips have already had accepted spans selected from the
+            # complete recording; preserve that single full-stream erosion without eroding twice.
+            preserve_preclip = role == "development_train"
+            if preserve_preclip or erosion_order == EROSION_ORDER_FULL_STREAM:
                 valid_admitted = binary_erosion(closed, structure=kernel, border_value=0)[raw]
+                if preserve_preclip and erosion_order == EROSION_ORDER_RELEASED:
+                    effective_erosion_order = "released_preclip_preserved"
+            else:
+                valid_admitted = binary_erosion(closed[raw], structure=kernel, border_value=0)
             strict_spans = [
                 s for s in _split_contiguous_spans(valid_admitted, raw) if s.length >= min_frames
             ]
@@ -360,17 +377,25 @@ def select_closed_segments(
 
         effective_spans = list(strict_spans)
         if allow_lab_sustained_grasp and not detector_defined and not strict_spans:
+            # Contract Update 11: erode the admitted sustained-grasp closed mask by edge_frames (3)
+            # at both ends of every contiguous run before selecting runs >= min_frames (no uneroded fallback).
             finite_mask = np.isfinite(admitted_g).all(axis=(1, 2, 3)) & (admitted_g[:, :, 4, 0] >= 0.0).all(axis=1)
-            fallback_runs = [s for s in _split_contiguous_spans(finite_mask, raw) if s.length >= min_frames]
-            if fallback_runs:
-                effective_spans = fallback_runs
-                exception_applied = "lab_sustained_grasp_fallback"
+            eroded_mask = np.zeros_like(finite_mask, dtype=bool)
+            for span in _split_contiguous_spans(finite_mask, raw):
+                run_eroded = binary_erosion(
+                    np.ones(span.length, dtype=bool), structure=kernel, border_value=0
+                )
+                eroded_mask[span.start_pos : span.stop_pos] = run_eroded
+            eroded_runs = [s for s in _split_contiguous_spans(eroded_mask, raw) if s.length >= min_frames]
+            if eroded_runs:
+                effective_spans = eroded_runs
+                exception_applied = "lab_sustained_grasp_eroded"
 
     strict_t = tuple(strict_spans)
     eff_t = tuple(effective_spans)
     return SegmentationResult(
         pose_kind=pose_kind,
-        erosion_order=erosion_order,
+        erosion_order=effective_erosion_order,
         case_id=case_id,
         opening_detector_defined=detector_defined,
         strict_segments=strict_t,
@@ -479,6 +504,7 @@ def write_segments_from_latents(
                 full_gripper=full_gripper,
                 admitted_gripper=admitted_gripper,
                 case_id=case_id,
+                role=role,
                 erosion_order=erosion_order,
                 allow_lab_sustained_grasp=allow_lab_sustained_grasp,
                 min_frames=min_frames,
@@ -581,12 +607,76 @@ def _verify_segment_directory_roles(segment_dir: Path | str, *, context: str) ->
     return files
 
 
+class SeededDynamicsBatchSampler(Sampler[list[tuple[int, int, int, int]]]):
+    """Deterministic batch sampler yielding ``(sample_idx, epoch, batch_idx, sample_pos)`` keys.
+
+    Supports loader wraps inside one epoch (reshuffling each pass deterministically) and
+    exact mid-epoch restart from ``(epoch, start_batch)``. Because every yielded sample key
+    carries ``(epoch, batch_idx, sample_pos)``, downstream draws in ``SeededSegmentDataset``
+    are independent across repeated visits to the same window and strictly independent of
+    ``DataLoader`` worker order (Contract Update 9).
+    """
+
+    def __init__(
+        self,
+        dataset_len: int,
+        batch_size: int,
+        *,
+        seed: int = 0,
+        iters_per_epoch: int | None = None,
+        epoch: int = 0,
+        start_batch: int = 0,
+        shuffle: bool = True,
+    ) -> None:
+        if dataset_len < batch_size or batch_size <= 0:
+            raise ValueError(
+                f"SeededDynamicsBatchSampler requires dataset_len ({dataset_len}) >= batch_size ({batch_size}) > 0."
+            )
+        self.dataset_len = int(dataset_len)
+        self.batch_size = int(batch_size)
+        self.seed = int(seed)
+        self.batches_per_pass = self.dataset_len // self.batch_size
+        self.iters_per_epoch = int(self.batches_per_pass if iters_per_epoch is None else iters_per_epoch)
+        if self.iters_per_epoch <= 0:
+            raise ValueError(f"iters_per_epoch must be positive, got {self.iters_per_epoch}.")
+        self.epoch = int(epoch)
+        self.start_batch = int(start_batch)
+        self.shuffle = bool(shuffle)
+
+    def set_epoch(self, epoch: int, *, start_batch: int = 0) -> None:
+        self.epoch = int(epoch)
+        self.start_batch = int(start_batch)
+
+    def _pass_order(self, pass_idx: int) -> np.ndarray:
+        if not self.shuffle:
+            return np.arange(self.dataset_len, dtype=np.int64)
+        ss = np.random.SeedSequence([self.seed, self.epoch, pass_idx, 0x50415353])
+        return np.random.default_rng(ss).permutation(self.dataset_len).astype(np.int64)
+
+    def batch_keys(self, batch_idx: int) -> list[tuple[int, int, int, int]]:
+        pass_idx, within_pass = divmod(int(batch_idx), self.batches_per_pass)
+        order = self._pass_order(pass_idx)
+        offset = within_pass * self.batch_size
+        indices = order[offset : offset + self.batch_size]
+        return [(int(idx), self.epoch, int(batch_idx), pos) for pos, idx in enumerate(indices)]
+
+    def __len__(self) -> int:
+        return max(0, self.iters_per_epoch - self.start_batch)
+
+    def __iter__(self):
+        for batch_idx in range(self.start_batch, self.iters_per_epoch):
+            yield self.batch_keys(batch_idx)
+
+
 class SeededSegmentDataset(Dataset):
-    """Deterministic seeded wrapper around ``deform360.data.SegmentDataset`` (Contract Update 6).
+    """Deterministic seeded wrapper around ``deform360.data.SegmentDataset`` (Contract Updates 6 & 9).
 
     Preserves the exact sampling formulas of ``SegmentDataset.__getitem__`` without modifying
-    ``deform360/data.py``, replaces ``default_rng(None)`` during training with a deterministic
-    seed keyed by ``(seed, epoch, sample_index)``, and optionally records every drawn window.
+    ``deform360/data.py``. When indexed with ``(sample_idx, epoch, batch_idx, sample_pos)``
+    keys (from ``SeededDynamicsBatchSampler``), repeated visits to the same window within one
+    epoch receive independent draws of ``(stride, start, ref, enc, hist_noise_std, noise_seed)``
+    that are reproducible by ``(seed, epoch, batch_idx, sample_pos)``, strictly independent of
+    ``DataLoader`` worker scheduling order, and identical after a restart.
     """
 
     def __init__(
@@ -599,13 +689,18 @@ class SeededSegmentDataset(Dataset):
         train: bool = True,
         seed: int = 0,
         record_draws: bool = True,
+        include_draw_meta: bool = True,
+        max_hist_noise: float = MAX_HIST_NOISE,
     ) -> None:
         _verify_segment_directory_roles(folder, context="seeded segment dataset initialization")
         self.inner = SegmentDataset(folder, seq_len, action_mean=action_mean, action_std=action_std, train=train)
         self.seed = int(seed)
         self.epoch = 0
         self.record_draws = bool(record_draws)
+        self.include_draw_meta = bool(include_draw_meta)
+        self.max_hist_noise = float(max_hist_noise)
         self.draw_log: list[WindowDrawRecord] = []
+        self._visit_counts: dict[tuple[int, int], int] = {}
 
     @property
     def files(self) -> list[Path]:
@@ -637,24 +732,50 @@ class SeededSegmentDataset(Dataset):
             h.close()
         self.inner.handles.clear()
 
-    def _rng_for(self, i: int) -> np.random.Generator:
-        if not self.inner.train:
-            return np.random.default_rng(1200 + int(i))
-        ss = np.random.SeedSequence([self.seed, self.epoch, int(i)])
-        return np.random.default_rng(ss)
+    def _unpack_key(self, key: int | tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        if isinstance(key, tuple):
+            if len(key) != 4:
+                raise ValueError(f"Expected 4-tuple (sample_idx, epoch, batch_idx, sample_pos), got {key!r}.")
+            sample_idx, epoch, batch_idx, sample_pos = (int(x) for x in key)
+            return sample_idx, epoch, batch_idx, sample_pos
+        sample_idx = int(key)
+        visit_key = (self.epoch, sample_idx)
+        visit = self._visit_counts.get(visit_key, 0)
+        self._visit_counts[visit_key] = visit + 1
+        return sample_idx, self.epoch, visit, sample_idx
 
-    def __getitem__(self, i: int) -> dict[str, torch.Tensor]:
-        ei, base = self.inner.index[i]
+    def _rngs_for(
+        self, sample_idx: int, epoch: int, batch_idx: int, sample_pos: int
+    ) -> tuple[np.random.Generator, np.random.Generator]:
+        if not self.inner.train:
+            return np.random.default_rng(1200 + int(sample_idx)), np.random.default_rng(2400 + int(sample_idx))
+        ss = np.random.SeedSequence([self.seed, int(epoch), int(batch_idx), int(sample_pos)])
+        win_ss, noise_ss = ss.spawn(2)
+        return np.random.default_rng(win_ss), np.random.default_rng(noise_ss)
+
+    def __getitem__(self, key: int | tuple[int, int, int, int]) -> dict[str, object]:
+        sample_idx, epoch, batch_idx, sample_pos = self._unpack_key(key)
+        ei, base = self.inner.index[sample_idx]
         if ei not in self.inner.handles:
             self.inner.handles[ei] = h5py.File(self.inner.files[ei], "r")
         f = self.inner.handles[ei]
         T = len(f["z"])
-        rng = self._rng_for(i)
-        d = int(rng.integers(1, min(MAX_STRIDE, (T - 1) // (self.inner.seq_len - 1)) + 1)) if self.inner.train else 1
-        s = int(rng.integers(0, T - (self.inner.seq_len - 1) * d)) if self.inner.train else base
+        win_rng, noise_rng = self._rngs_for(sample_idx, epoch, batch_idx, sample_pos)
+        d = int(win_rng.integers(1, min(MAX_STRIDE, (T - 1) // (self.inner.seq_len - 1)) + 1)) if self.inner.train else 1
+        s = int(win_rng.integers(0, T - (self.inner.seq_len - 1) * d)) if self.inner.train else base
         ix = s + np.arange(self.inner.seq_len) * d
-        ref = int(rng.integers(0, s + 4 * d + 1))
-        enc = int(rng.integers(f["z"].shape[1])) if self.inner.train else 0
+        ref = int(win_rng.integers(0, s + 4 * d + 1))
+        enc = int(win_rng.integers(f["z"].shape[1])) if self.inner.train else 0
+        n_ar_steps = max(1, int(self.inner.seq_len) - N_HISTORY)
+        if self.inner.train:
+            hist_noise_std = (noise_rng.random((n_ar_steps, N_HISTORY), dtype=np.float32) * self.max_hist_noise).astype(
+                np.float32
+            )
+            noise_seed = int(noise_rng.integers(0, 2**62, dtype=np.int64))
+        else:
+            hist_noise_std = np.full((n_ar_steps, N_HISTORY), 0.02, dtype=np.float32)
+            noise_seed = 0
+
         raw = f["action"][:]
         act, anchor_act = with_stride(raw[ix], d), with_stride(raw[[ref]], 1)
         if self.inner.action_mean is not None:
@@ -663,37 +784,102 @@ class SeededSegmentDataset(Dataset):
         if self.record_draws:
             self.draw_log.append(
                 WindowDrawRecord(
-                    sample_index=int(i),
-                    epoch=self.epoch,
+                    sample_index=sample_idx,
+                    epoch=epoch,
+                    batch_index=batch_idx,
+                    sample_position=sample_pos,
                     file_index=int(ei),
                     base_start=int(base),
                     stride=d,
                     start=s,
                     ref=ref,
                     enc=enc,
+                    noise_seed=noise_seed,
                     seq_len=int(self.inner.seq_len),
                     train=bool(self.inner.train),
                 )
             )
-        return dict(
+        item: dict[str, object] = dict(
             z_seq=torch.from_numpy(np.stack([f["z"][t, enc] for t in ix]).astype(np.float32)),
             actions=torch.from_numpy(act),
             anchor=torch.from_numpy(f["z"][ref, enc].astype(np.float32)[None]),
             anchor_action=torch.from_numpy(anchor_act),
             obj_occ=torch.from_numpy(f["obj_occ"][ix].astype(np.float32)),
         )
+        if self.include_draw_meta:
+            item["hist_noise_std"] = torch.from_numpy(hist_noise_std)
+            item["noise_seed"] = torch.tensor(noise_seed, dtype=torch.int64)
+            item["draw_meta"] = {
+                "sample_index": sample_idx,
+                "epoch": epoch,
+                "batch_index": batch_idx,
+                "sample_position": sample_pos,
+                "file_index": int(ei),
+                "stride": d,
+                "start": s,
+                "ref": ref,
+                "enc": enc,
+            }
+        return item
 
     def write_draw_log_tsv(self, path: Path | str) -> Path:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        lines = ["sample_index\tepoch\tfile_index\tbase_start\tstride\tstart\tref\tenc\tseq_len\ttrain"]
+        lines = [
+            "sample_index\tepoch\tbatch_index\tsample_position\tfile_index\tbase_start\t"
+            "stride\tstart\tref\tenc\tnoise_seed\tseq_len\ttrain"
+        ]
         for r in self.draw_log:
             lines.append(
-                f"{r.sample_index}\t{r.epoch}\t{r.file_index}\t{r.base_start}\t{r.stride}\t"
-                f"{r.start}\t{r.ref}\t{r.enc}\t{r.seq_len}\t{r.train}"
+                f"{r.sample_index}\t{r.epoch}\t{r.batch_index}\t{r.sample_position}\t{r.file_index}\t"
+                f"{r.base_start}\t{r.stride}\t{r.start}\t{r.ref}\t{r.enc}\t{r.noise_seed}\t{r.seq_len}\t{r.train}"
             )
         out.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return out
+
+
+def build_seeded_dynamics_loader(
+    folder: Path | str,
+    *,
+    seq_len: int = DEFAULT_SEQ_LEN,
+    batch_size: int = 8,
+    action_mean: np.ndarray | None = None,
+    action_std: np.ndarray | None = None,
+    train: bool = True,
+    seed: int = 0,
+    epoch: int = 0,
+    start_batch: int = 0,
+    iters_per_epoch: int | None = None,
+    num_workers: int = 0,
+    pin_memory: bool = False,
+) -> tuple[SeededSegmentDataset, SeededDynamicsBatchSampler, DataLoader]:
+    """Build a worker-order-independent, restart-reproducible DataLoader around ``SegmentDataset``."""
+    ds = SeededSegmentDataset(
+        folder,
+        seq_len=seq_len,
+        action_mean=action_mean,
+        action_std=action_std,
+        train=train,
+        seed=seed,
+        record_draws=(num_workers == 0),
+        include_draw_meta=True,
+    )
+    sampler = SeededDynamicsBatchSampler(
+        len(ds),
+        batch_size=batch_size,
+        seed=seed,
+        iters_per_epoch=iters_per_epoch,
+        epoch=epoch,
+        start_batch=start_batch,
+        shuffle=train,
+    )
+    loader = DataLoader(
+        ds,
+        batch_sampler=sampler,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+    )
+    return ds, sampler, loader
 
 
 def compute_action_norm_from_segments(

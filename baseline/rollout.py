@@ -92,7 +92,8 @@ class RolloutResult:
     control_rule: str
     method: str
     start_rule: str = START_RULE_FIVE_FRAME
-    stop_frame: int | None = None
+    end_frame: int | None = None  # roster's original exclusive end
+    stop_frame: int | None = None  # explicit exclusive rollout stop (<= end_frame)
     run_seed: int = 0
     generator_reset_before_frame: int | None = None
     frames: tuple[PredictionFrame, ...] | None = None
@@ -207,6 +208,50 @@ class HistoryNoiseRecorder:
                 )
             )
         return noisy, noise
+
+    def sample_train_from_batch(
+        self,
+        z_hist: torch.Tensor,
+        *,
+        hist_noise_std: torch.Tensor,
+        noise_seed: torch.Tensor,
+        ar_step: int = 0,
+        epoch: int = 0,
+        batch_idx: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply per-sample worker-order-independent history noise keyed by ``(seed, epoch, batch, sample_pos)``.
+
+        Consumes ``hist_noise_std`` ``[B, n_ar_steps, 5]`` and ``noise_seed`` ``[B]`` produced by
+        ``SeededSegmentDataset`` + ``SeededDynamicsBatchSampler`` (Contract Update 9).
+        """
+        if z_hist.ndim != 6 or z_hist.shape[1] != N_HISTORY:
+            raise ValueError(f"Expected z_hist shape (B, {N_HISTORY}, ...), got {tuple(z_hist.shape)}.")
+        B = z_hist.shape[0]
+        dev = z_hist.device
+        noise_std = hist_noise_std[:, int(ar_step), :].to(device=dev, dtype=torch.float32)
+        seeds = noise_seed.detach().cpu().tolist()
+        noisy_chunks: list[torch.Tensor] = []
+        for b in range(B):
+            sample_seed = (int(seeds[b]) + int(ar_step) * 0x9E3779B9) & ((1 << 63) - 1)
+            gen = torch.Generator(device="cpu")
+            gen.manual_seed(sample_seed)
+            eps = torch.randn(z_hist[b].shape, generator=gen, device="cpu", dtype=torch.float32).to(
+                device=dev, dtype=z_hist.dtype
+            )
+            pert = eps * noise_std[b, :, None, None, None, None].to(z_hist.dtype)
+            noisy_chunks.append(z_hist[b] + pert)
+            self.draws.append(
+                HistoryNoiseDraw(
+                    step_index=int(batch_idx),
+                    epoch=int(epoch),
+                    ar_step=int(ar_step),
+                    mode="train",
+                    seed=sample_seed,
+                    noise_std=tuple(float(v) for v in noise_std[b].detach().cpu().tolist()),
+                    perturbation_l2=float(torch.linalg.vector_norm(pert.float()).item()),
+                )
+            )
+        return torch.stack(noisy_chunks, dim=0), noise_std
 
     def record_infer(
         self,
@@ -613,22 +658,33 @@ def _extract_latent_variant(z: np.ndarray | torch.Tensor, *, variant: int = 0) -
 
 
 def _enforce_exclusive_stop_frame(
-    frame_indices: np.ndarray, *, stop_frame: int | None, min_first_target: int
-) -> int:
-    """Validate explicit exclusive ``stop_frame`` and refuse any request at or beyond it."""
-    if stop_frame is None:
-        return int(frame_indices[-1]) + 1
-    sf = int(stop_frame)
-    if sf <= min_first_target:
+    frame_indices: np.ndarray,
+    *,
+    stop_frame: int | None,
+    end_frame: int | None = None,
+    min_first_target: int,
+) -> tuple[int, int]:
+    """Validate explicit exclusive ``stop_frame`` and roster ``end_frame`` (Contract Update 11).
+
+    Accepts action rows up to ``stop_frame`` exclusive, keeps the roster's original
+    ``end_frame`` in metadata, and refuses any extra action row at or beyond ``stop_frame``.
+    """
+    eff_stop = int(frame_indices[-1]) + 1 if stop_frame is None else int(stop_frame)
+    eff_end = eff_stop if end_frame is None else int(end_frame)
+    if eff_stop > eff_end:
         raise ValueError(
-            f"Exclusive stop_frame={sf} leaves no target frame (first target is {min_first_target})."
+            f"Exclusive stop_frame={eff_stop} cannot exceed roster end_frame={eff_end}."
+        )
+    if eff_stop <= min_first_target:
+        raise ValueError(
+            f"Exclusive stop_frame={eff_stop} leaves no target frame (first target is {min_first_target})."
         )
     max_req = int(frame_indices[-1])
-    if max_req >= sf:
+    if max_req >= eff_stop:
         raise ValueError(
-            f"Refused rollout request reaching frame {max_req} at or beyond exclusive stop_frame={sf}."
+            f"Refused rollout request reaching frame {max_req} at or beyond exclusive stop_frame={eff_stop}."
         )
-    return sf
+    return eff_stop, eff_end
 
 
 def _validate_seed_and_controls(
@@ -638,7 +694,8 @@ def _validate_seed_and_controls(
     *,
     start_rule: str = START_RULE_FIVE_FRAME,
     stop_frame: int | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    end_frame: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int]:
     if start_rule not in VALID_START_RULES:
         raise ValueError(f"Unsupported start_rule {start_rule!r}; expected one of {sorted(VALID_START_RULES)}.")
     required_seed_len = N_HISTORY if start_rule == START_RULE_FIVE_FRAME else 1
@@ -666,8 +723,8 @@ def _validate_seed_and_controls(
             f"got {ctrl_idx[:required_seed_len].tolist()}."
         )
 
-    eff_stop = _enforce_exclusive_stop_frame(
-        ctrl_idx, stop_frame=stop_frame, min_first_target=int(seed_idx[-1]) + 1
+    eff_stop, eff_end = _enforce_exclusive_stop_frame(
+        ctrl_idx, stop_frame=stop_frame, end_frame=end_frame, min_first_target=int(seed_idx[-1]) + 1
     )
 
     grip = normalize_gripper_array(controller_gripper)
@@ -675,7 +732,7 @@ def _validate_seed_and_controls(
         raise ValueError(
             f"controller_gripper length {len(grip)} != controller_frame_indices length {len(ctrl_idx)}."
         )
-    return seed_idx, ctrl_idx, grip, eff_stop
+    return seed_idx, ctrl_idx, grip, eff_stop, eff_end
 
 
 def _decode_frame_from_latent(
@@ -715,6 +772,7 @@ def run_open_loop_rollout(
     control_rule: str = CONTROL_RECORDED,
     start_rule: str = START_RULE_FIVE_FRAME,
     stop_frame: int | None = None,
+    end_frame: int | None = None,
     run_seed: int = 0,
     noise_recorder: HistoryNoiseRecorder | None = None,
     decode_fn: DecodeFn | None = None,
@@ -741,12 +799,13 @@ def run_open_loop_rollout(
             f"control_rule must be {CONTROL_RECORDED!r} or {CONTROL_STATIONARY!r}, got {control_rule!r}."
         )
 
-    seed_idx, ctrl_idx, grip, eff_stop = _validate_seed_and_controls(
+    seed_idx, ctrl_idx, grip, eff_stop, eff_end = _validate_seed_and_controls(
         seed_frame_indices,
         controller_frame_indices,
         controller_gripper,
         start_rule=start_rule,
         stop_frame=stop_frame,
+        end_frame=end_frame,
     )
     n_seed = len(seed_idx)
     z_seed_np = _extract_latent_variant(seed_latents, variant=variant)
@@ -909,6 +968,7 @@ def run_open_loop_rollout(
         control_rule=control_rule,
         method=method,
         start_rule=start_rule,
+        end_frame=eff_end,
         stop_frame=eff_stop,
         run_seed=int(run_seed),
         generator_reset_before_frame=first_target_frame,
@@ -925,6 +985,7 @@ def run_decoded_persistence(
     pose_kind: str,
     model_T_world: np.ndarray | None = None,
     stop_frame: int | None = None,
+    end_frame: int | None = None,
     signed_rgb: bool = False,
     device: str | torch.device = "cpu",
     variant: int = 0,
@@ -938,8 +999,8 @@ def run_decoded_persistence(
         ctrl_idx[:N_HISTORY], seed_idx
     ):
         raise ValueError("controller_frame_indices must start with the 5 seed frames and include >= 1 target.")
-    eff_stop = _enforce_exclusive_stop_frame(
-        ctrl_idx, stop_frame=stop_frame, min_first_target=int(seed_idx[-1]) + 1
+    eff_stop, eff_end = _enforce_exclusive_stop_frame(
+        ctrl_idx, stop_frame=stop_frame, end_frame=end_frame, min_first_target=int(seed_idx[-1]) + 1
     )
 
     z_seed_np = _extract_latent_variant(seed_latents, variant=variant)
@@ -999,6 +1060,7 @@ def run_decoded_persistence(
         control_rule=CONTROL_PERSISTENCE,
         method=METHOD_PERSISTENCE,
         start_rule=START_RULE_FIVE_FRAME,
+        end_frame=eff_end,
         stop_frame=eff_stop,
         frames=tuple(frames),
     )
@@ -1037,6 +1099,7 @@ def run_true_history_rollout(
     case_id: str = "",
     model_T_world: np.ndarray | None = None,
     stop_frame: int | None = None,
+    end_frame: int | None = None,
     run_seed: int = 0,
     noise_recorder: HistoryNoiseRecorder | None = None,
     decode_fn: DecodeFn | None = None,
@@ -1067,8 +1130,8 @@ def run_true_history_rollout(
         raise ValueError(
             f"reference_frame_indices must be strictly consecutive step 1 with length >= {N_HISTORY + 1}."
         )
-    eff_stop = _enforce_exclusive_stop_frame(
-        ref_idx, stop_frame=stop_frame, min_first_target=int(ref_idx[N_HISTORY - 1]) + 1
+    eff_stop, eff_end = _enforce_exclusive_stop_frame(
+        ref_idx, stop_frame=stop_frame, end_frame=end_frame, min_first_target=int(ref_idx[N_HISTORY - 1]) + 1
     )
 
     grip = normalize_gripper_array(controller_gripper)
@@ -1208,6 +1271,7 @@ def run_true_history_rollout(
         control_rule=CONTROL_TRUE_HISTORY,
         method=METHOD_TRUE_HISTORY,
         start_rule=START_RULE_FIVE_FRAME,
+        end_frame=eff_end,
         stop_frame=eff_stop,
         run_seed=int(run_seed),
         generator_reset_before_frame=first_target_frame,
@@ -1554,7 +1618,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("Normal rollout requires --seed-latents and --seed-episode.")
         seed_lat = load_seed_latent_file(args.seed_latents, start_rule=args.start_rule)
         seed_ctrl = load_seed_controls_file(args.seed_episode)
-        stop_frame = args.stop_frame if args.stop_frame is not None else int(seed_ctrl["metadata"]["end_frame"])
+        roster_end_frame = int(seed_ctrl["metadata"]["end_frame"])
+        stop_frame = args.stop_frame if args.stop_frame is not None else roster_end_frame
         model, mean, std = load_frozen_dynamics(
             args.checkpoint,
             width=args.width,
@@ -1577,6 +1642,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             control_rule=args.control_rule,
             start_rule=args.start_rule,
             stop_frame=stop_frame,
+            end_frame=roster_end_frame,
             run_seed=args.seed,
             noise_recorder=recorder,
             device=args.device,
@@ -1596,6 +1662,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         h5.attrs["method"] = result.method
         h5.attrs["control_rule"] = result.control_rule
         h5.attrs["start_rule"] = result.start_rule
+        h5.attrs["end_frame"] = int(result.end_frame) if result.end_frame is not None else -1
         h5.attrs["stop_frame"] = int(result.stop_frame) if result.stop_frame is not None else -1
         h5.attrs["run_seed"] = int(result.run_seed)
         h5.attrs["generator_reset_before_frame"] = (

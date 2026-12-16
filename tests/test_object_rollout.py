@@ -65,7 +65,9 @@ from baseline.segments import (
     EROSION_ORDER_RELEASED,
     POSE_KIND_DEFORM360,
     POSE_KIND_LAB,
+    SeededDynamicsBatchSampler,
     SeededSegmentDataset,
+    build_seeded_dynamics_loader,
     compute_action_norm_from_segments,
     deform360_actions,
     gripper_to_actions,
@@ -241,7 +243,7 @@ def test_lab_pad_actions_no_deform360_offset_and_transforms_once():
 # ---------------------------------------------------------------------------
 
 
-def test_40_state_segment_and_seeded_wrapper_reproducibility(tmp_path: Path):
+def test_40_state_segment_preserves_preclip_and_update9_loader_wrap_workers_restart(tmp_path: Path):
     full_g = _make_synthetic_deform360_gripper(90, num_arms=2, closed_slice=slice(10, 70), seed=1)
     raw_frame = np.arange(15, 55, dtype=np.int64)  # 40 admitted states inside [13, 67)
     lat_path = _write_synthetic_latent_file(
@@ -253,17 +255,25 @@ def test_40_state_segment_and_seeded_wrapper_reproducibility(tmp_path: Path):
         num_variants=2,
     )
 
-    # Full-stream option preserves pre-clipped 40-state span -> 30 eleven-state starts.
-    seg_dir = tmp_path / "segments_full"
-    summary = write_segments_from_latents([lat_path], seg_dir, erosion_order=EROSION_ORDER_FULL_STREAM)
-    assert summary["erosion_order"] == EROSION_ORDER_FULL_STREAM
+    # Audit C2: default write_segments_from_latents on a development_train clip MUST NOT erode
+    # the already-selected clip a second time -> keeps all 40 states and 30 starts!
+    seg_dir = tmp_path / "segments_dev_clip"
+    summary = write_segments_from_latents([lat_path], seg_dir)
     assert summary["segments"] == 1 and summary["frames"] == 40 and summary["starts"] == 30
 
-    # Default released order erodes the admitted 40-state slice with zero border -> 34 states, 24 starts.
-    seg_rel_dir = tmp_path / "segments_released"
-    summary_rel = write_segments_from_latents([lat_path], seg_rel_dir)
-    assert summary_rel["erosion_order"] == EROSION_ORDER_RELEASED
-    assert summary_rel["segments"] == 1 and summary_rel["frames"] == 34 and summary_rel["starts"] == 24
+    # Evaluation prefix on the same slice uses released slice-erosion by default -> 34 states, 24 starts.
+    eval_lat = _write_synthetic_latent_file(
+        tmp_path / "eval_ep.h5",
+        raw_frame=raw_frame,
+        gripper=full_g[raw_frame],
+        full_gripper=full_g,
+        role="evaluation_fit",
+        num_variants=2,
+    )
+    seg_eval_dir = tmp_path / "segments_eval"
+    summary_eval = write_segments_from_latents([eval_lat], seg_eval_dir)
+    assert summary_eval["erosion_order"] == EROSION_ORDER_RELEASED
+    assert summary_eval["segments"] == 1 and summary_eval["frames"] == 34 and summary_eval["starts"] == 24
 
     seg_file = seg_dir / "segment_00000.h5"
     with h5py.File(seg_file, "r") as f:
@@ -285,27 +295,106 @@ def test_40_state_segment_and_seeded_wrapper_reproducibility(tmp_path: Path):
         h.close()
     val_ds.handles.clear()
 
-    # Contract Update 6: SeededSegmentDataset wraps SegmentDataset deterministically and logs draws.
-    ds_a = SeededSegmentDataset(seg_dir, seq_len=11, action_mean=mean, action_std=std, train=True, seed=42)
-    ds_b = SeededSegmentDataset(seg_dir, seq_len=11, action_mean=mean, action_std=std, train=True, seed=42)
-    ds_c = SeededSegmentDataset(seg_dir, seq_len=11, action_mean=mean, action_std=std, train=True, seed=99)
+    # Contract Update 9: loader wrap inside one epoch gives repeated visits to the same window
+    # independent draws of (stride, start, ref, variant, noise), identical across num_workers=0 vs 2,
+    # and identical after a restart from (epoch=0, start_batch=4).
+    ds0, samp0, loader0 = build_seeded_dynamics_loader(
+        seg_dir,
+        seq_len=11,
+        batch_size=8,
+        action_mean=mean,
+        action_std=std,
+        train=True,
+        seed=42,
+        epoch=0,
+        iters_per_epoch=10,  # 80 samples over 30 starts -> wraps twice within epoch 0!
+        num_workers=0,
+    )
+    ds2, samp2, loader2 = build_seeded_dynamics_loader(
+        seg_dir,
+        seq_len=11,
+        batch_size=8,
+        action_mean=mean,
+        action_std=std,
+        train=True,
+        seed=42,
+        epoch=0,
+        iters_per_epoch=10,
+        num_workers=2,
+    )
+    ds_r, samp_r, loader_r = build_seeded_dynamics_loader(
+        seg_dir,
+        seq_len=11,
+        batch_size=8,
+        action_mean=mean,
+        action_std=std,
+        train=True,
+        seed=42,
+        epoch=0,
+        start_batch=4,
+        iters_per_epoch=10,
+        num_workers=0,
+    )
     try:
-        for i in range(10):
-            xa, xb = ds_a[i], ds_b[i]
-            torch.testing.assert_close(xa["z_seq"], xb["z_seq"])
-            torch.testing.assert_close(xa["actions"], xb["actions"])
-            torch.testing.assert_close(xa["anchor"], xb["anchor"])
-            _ = ds_c[i]
-        assert ds_a.draw_log == ds_b.draw_log
-        assert ds_a.draw_log != ds_c.draw_log
-        for rec in ds_a.draw_log:
-            assert rec.ref <= rec.start + 4 * rec.stride
-        draw_tsv = ds_a.write_draw_log_tsv(tmp_path / "draws.tsv")
-        assert len(draw_tsv.read_text(encoding="utf-8").strip().splitlines()) == 11
+        batches0 = list(loader0)
+        batches2 = list(loader2)
+        batches_r = list(loader_r)
+        assert len(batches0) == 10 and len(batches2) == 10 and len(batches_r) == 6
+
+        # 1) Worker-order independence (num_workers=0 vs num_workers=2) + noise replay equality.
+        rec0 = HistoryNoiseRecorder(seed=42, device="cpu")
+        rec2 = HistoryNoiseRecorder(seed=42, device="cpu")
+        rec_r = HistoryNoiseRecorder(seed=42, device="cpu")
+        visits_by_sample: dict[int, list[tuple]] = {}
+        for b_idx, (b0, b2) in enumerate(zip(batches0, batches2)):
+            torch.testing.assert_close(b0["z_seq"], b2["z_seq"])
+            torch.testing.assert_close(b0["actions"], b2["actions"])
+            torch.testing.assert_close(b0["anchor"], b2["anchor"])
+            torch.testing.assert_close(b0["hist_noise_std"], b2["hist_noise_std"])
+            torch.testing.assert_close(b0["noise_seed"], b2["noise_seed"])
+            n0, ns0 = rec0.sample_train_from_batch(
+                b0["z_seq"][:, :5], hist_noise_std=b0["hist_noise_std"], noise_seed=b0["noise_seed"], ar_step=0, epoch=0, batch_idx=b_idx
+            )
+            n2, ns2 = rec2.sample_train_from_batch(
+                b2["z_seq"][:, :5], hist_noise_std=b2["hist_noise_std"], noise_seed=b2["noise_seed"], ar_step=0, epoch=0, batch_idx=b_idx
+            )
+            torch.testing.assert_close(n0, n2)
+            torch.testing.assert_close(ns0, ns2)
+
+            dm = b0["draw_meta"]
+            for pos in range(8):
+                s_idx = int(dm["sample_index"][pos])
+                d_val = int(dm["stride"][pos])
+                st_val = int(dm["start"][pos])
+                rf_val = int(dm["ref"][pos])
+                enc_val = int(dm["enc"][pos])
+                assert rf_val <= st_val + 4 * d_val
+                visits_by_sample.setdefault(s_idx, []).append(
+                    (d_val, st_val, rf_val, enc_val, int(b0["noise_seed"][pos]))
+                )
+
+            if b_idx >= 4:
+                br = batches_r[b_idx - 4]
+                torch.testing.assert_close(b0["z_seq"], br["z_seq"])
+                torch.testing.assert_close(b0["actions"], br["actions"])
+                torch.testing.assert_close(b0["hist_noise_std"], br["hist_noise_std"])
+                torch.testing.assert_close(b0["noise_seed"], br["noise_seed"])
+                nr, _ = rec_r.sample_train_from_batch(
+                    br["z_seq"][:, :5], hist_noise_std=br["hist_noise_std"], noise_seed=br["noise_seed"], ar_step=0, epoch=0, batch_idx=b_idx
+                )
+                torch.testing.assert_close(n0, nr)
+
+        # 2) Repeated visits to the same window inside one epoch get independent draws!
+        repeated = [v for v in visits_by_sample.values() if len(v) >= 2]
+        assert len(repeated) >= 10
+        distinct_repeated = sum(1 for v in repeated if len(set(v)) == len(v))
+        assert distinct_repeated == len(repeated)
+        draw_tsv = ds0.write_draw_log_tsv(tmp_path / "draws.tsv")
+        assert len(draw_tsv.read_text(encoding="utf-8").strip().splitlines()) == 81
     finally:
-        ds_a.close()
-        ds_b.close()
-        ds_c.close()
+        ds0.close()
+        ds2.close()
+        ds_r.close()
 
     info = verify_segment_batches(seg_dir, seg_dir, seq_len=11, batch_size=8)
     assert info["train_starts"] == 30 and info["val_starts"] == 30
@@ -320,16 +409,29 @@ def test_missing_full_gripper_for_deform360_fails_closed():
         select_closed_segments(raw, pose_kind=POSE_KIND_DEFORM360, full_gripper=None, admitted_gripper=g)
 
 
-def test_lab_sustained_grasp_fallback_reports_strict_zero_and_effective_run():
-    g = np.zeros((45, 2, 5, 3), dtype=np.float32)
-    g[:, :, 1:4] = np.eye(3, dtype=np.float32)
-    g[:, :, 4, 0] = 0.01
-    raw = np.arange(100, 145, dtype=np.int64)
-    res = select_closed_segments(raw, pose_kind=POSE_KIND_LAB, admitted_gripper=g)
-    assert not res.opening_detector_defined
-    assert res.strict_frames == 0
-    assert res.effective_frames == 45 and res.effective_starts == 35
-    assert res.exception_applied == "lab_sustained_grasp_fallback"
+def test_lab_sustained_grasp_update11_erodes_both_ends_no_uneroded_fallback():
+    # Uninterrupted 500-state lab window [171..670] -> eroded 3 states at both ends ->
+    # [174..667] = 494 states and 484 eleven-state starts.
+    g500 = np.zeros((500, 2, 5, 3), dtype=np.float32)
+    g500[:, :, 1:4] = np.eye(3, dtype=np.float32)
+    g500[:, :, 4, 0] = 0.01
+    raw500 = np.arange(171, 671, dtype=np.int64)
+    res500 = select_closed_segments(raw500, pose_kind=POSE_KIND_LAB, admitted_gripper=g500)
+    assert not res500.opening_detector_defined
+    assert res500.strict_frames == 0
+    assert res500.effective_frames == 494
+    assert res500.effective_starts == 484
+    assert len(res500.effective_segments) == 1
+    assert (res500.effective_segments[0].raw_start, res500.effective_segments[0].raw_stop) == (174, 668)
+    assert res500.exception_applied == "lab_sustained_grasp_eroded"
+
+    # Short 35-state sustained grasp erodes to 29 < 30 -> 0 states (no uneroded fallback!).
+    g35 = g500[:35]
+    raw35 = np.arange(100, 135, dtype=np.int64)
+    res35 = select_closed_segments(raw35, pose_kind=POSE_KIND_LAB, admitted_gripper=g35)
+    assert res35.effective_frames == 0
+    assert res35.effective_starts == 0
+    assert res35.exception_applied is None
 
 
 def test_role_guards_reject_development_reference_before_array_reads(tmp_path: Path):
@@ -398,18 +500,39 @@ def test_role_guards_reject_development_reference_before_array_reads(tmp_path: P
     reason="Local Deform360 processed dataset or rosters not available.",
 )
 def test_real_deform360_update2_released_default_and_full_stream_option():
-    # Six rope training recordings: 764 states, 674 starts under default released order.
+    # Six rope training recordings: 764 states, 674 starts under default released order
+    # (both on full timelines AND when already pre-clipped to accepted spans with role="development_train").
     rope_frames = rope_starts = 0
+    rope_preclip_frames = rope_preclip_starts = 0
     for ep in (3, 4, 5, 7, 8, 9):
         full_g = robot_actions(DEFORM360_PROCESSED, f"001-rope/episode_{ep}")
         raw_all = np.arange(len(full_g), dtype=np.int64)
-        res = select_closed_segments(raw_all, pose_kind=POSE_KIND_DEFORM360, full_gripper=full_g)
-        assert res.erosion_order == EROSION_ORDER_RELEASED
+        res = select_closed_segments(
+            raw_all, pose_kind=POSE_KIND_DEFORM360, full_gripper=full_g, role="development_train"
+        )
         assert res.exception_applied is None
         rope_frames += res.strict_frames
         rope_starts += res.strict_starts
-    assert rope_frames == 764
-    assert rope_starts == 674
+        # Pre-clipped accepted spans passed again with role="development_train" must NOT erode twice!
+        accepted_raw = np.concatenate([np.arange(sp.raw_start, sp.raw_stop, dtype=np.int64) for sp in res.effective_segments])
+        res_pre = select_closed_segments(
+            accepted_raw, pose_kind=POSE_KIND_DEFORM360, full_gripper=full_g, role="development_train"
+        )
+        rope_preclip_frames += res_pre.effective_frames
+        rope_preclip_starts += res_pre.effective_starts
+    assert (rope_frames, rope_starts) == (764, 674)
+    assert (rope_preclip_frames, rope_preclip_starts) == (764, 674)
+
+    # First rope clip [69..108] with role="development_train" keeps all 40 frames and 30 starts!
+    rope3_fg = robot_actions(DEFORM360_PROCESSED, "001-rope/episode_3")
+    res_clip = select_closed_segments(
+        np.arange(69, 109, dtype=np.int64),
+        pose_kind=POSE_KIND_DEFORM360,
+        full_gripper=rope3_fg,
+        role="development_train",
+    )
+    assert (res_clip.effective_frames, res_clip.effective_starts) == (40, 30)
+    assert (res_clip.effective_segments[0].raw_start, res_clip.effective_segments[0].raw_stop) == (69, 109)
 
     twenty = json.loads((ROSTER_DIR / "deform360_twenty.json").read_text())["deform360_twenty_entries"]
     adv5 = json.loads((ROSTER_DIR / "deform360_adversarial_five.json").read_text())["deform360_adv5_entries"]
@@ -615,7 +738,8 @@ def test_normal_rollout_causality_stop_frame_and_generator_reset():
     amean = np.zeros(23, dtype=np.float32)
     astd = np.ones(23, dtype=np.float32)
 
-    # Update 7: explicit exclusive stop_frame refuses request reaching stop_frame (83 >= 83).
+    # Update 11: stopped rollout accepts action rows up to stop_frame=84 while keeping roster end_frame=109,
+    # and refuses an extra action row at 84.
     with pytest.raises(ValueError, match="exclusive stop_frame=83"):
         run_open_loop_rollout(
             seed_latents=ref_latents_a[:5],
@@ -627,6 +751,7 @@ def test_normal_rollout_causality_stop_frame_and_generator_reset():
             action_mean=amean,
             action_std=astd,
             stop_frame=83,
+            end_frame=109,
             device="cpu",
         )
 
@@ -646,12 +771,14 @@ def test_normal_rollout_causality_stop_frame_and_generator_reset():
         action_std=astd,
         control_rule=CONTROL_RECORDED,
         stop_frame=84,
+        end_frame=109,
         run_seed=1234,
         device="cpu",
     )
     assert torch.equal(global_before, torch.get_rng_state())
     assert res_a.generator_reset_before_frame == s + 5
     assert res_a.stop_frame == 84
+    assert res_a.end_frame == 109
 
     # Advance global RNG arbitrarily, then run stationary condition with same run_seed=1234 ->
     # first step's internal randn_like sample in deform360.train.step must match identically!
