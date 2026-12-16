@@ -161,3 +161,17 @@ with Task 2's shared parent reader (`belt_perception.world_simulator_baseline.fo
   ($P R^\mathsf{T} P^\mathsf{T} c_m$), and optional occupied-cell centers from model
   coordinates to native recording coordinates via `inv(model_T_world)` while storing direct
   `[0, 1]` colors without a second conversion.
+
+## 8. Lab Workspace Adapter (Contract Update 5, Separate from Deform360)
+
+Deform360 jobs use `deform360/train.py` and `SpatialCoarse` with default `BOUNDS` unchanged.
+For lab jobs, `baseline/rollout.py` provides a separate audited adapter:
+
+- `LabWorkspaceSpec` requires transfer bounds frozen without evaluation-object observations.
+- `build_lab_dynamics_adapter` and `reload_lab_dynamics_weights` bind the frozen lab origin
+  and `(workspace_max_m - workspace_min_m) / 32` spacing to `SpatialCoarse.lo` and
+  `SpatialCoarse.vs` both at construction and after every restricted checkpoint load so
+  checkpoint buffers from Deform360 never overwrite the lab box.
+- `verify_lab_workspace_binding` verifies encoder bounds, `spatial_action` contact-map
+  peaks, `gripper_region` loss boxes, and decoded metric cell coordinates against the same
+  frozen box before any optimization begins.

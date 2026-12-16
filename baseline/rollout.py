@@ -358,6 +358,181 @@ def bind_workspace(
     return model
 
 
+@dataclass(frozen=True)
+class LabWorkspaceSpec:
+    """Frozen lab workspace box bound to ``SpatialCoarse`` (Contract Update 5)."""
+
+    workspace_min_m: tuple[float, float, float]
+    workspace_max_m: tuple[float, float, float]
+    frozen_without_eval_objects: bool = True
+    label: str = "lab_fixed_box"
+
+    def __post_init__(self) -> None:
+        if not self.frozen_without_eval_objects:
+            raise ValueError(
+                "Lab workspace transfer bounds must be frozen without evaluation-object observations."
+            )
+        lo = np.asarray(self.workspace_min_m, dtype=np.float64)
+        hi = np.asarray(self.workspace_max_m, dtype=np.float64)
+        if lo.shape != (3,) or hi.shape != (3,) or not (np.isfinite(lo).all() and np.isfinite(hi).all()):
+            raise ValueError(f"Invalid lab workspace bounds: lo={lo}, hi={hi}.")
+        if not (hi > lo).all():
+            raise ValueError(f"workspace_max_m must exceed workspace_min_m on all axes: lo={lo}, hi={hi}.")
+
+    @property
+    def spacing_m(self) -> np.ndarray:
+        lo = np.asarray(self.workspace_min_m, dtype=np.float64)
+        hi = np.asarray(self.workspace_max_m, dtype=np.float64)
+        return (hi - lo) / float(GRID)
+
+
+def reload_lab_dynamics_weights(
+    model: SpatialCoarse,
+    checkpoint_path: Path | str,
+    workspace: LabWorkspaceSpec,
+    *,
+    action_mean: np.ndarray | None = None,
+    action_std: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Load weights into a lab ``SpatialCoarse`` model and re-bind ``lo`` and ``vs`` afterward."""
+    ck = restricted_load_dynamics_checkpoint(checkpoint_path)
+    state_dict = ck["model_state_dict"] if isinstance(ck, dict) and "model_state_dict" in ck else ck
+    clean_sd = {k.replace("_orig_mod.", ""): v for k, v in state_dict.items()}
+    model.load_state_dict(clean_sd)
+    # Re-bind lab workspace origin and spacing AFTER weight load (checkpoint buffers may hold Deform360 BOUNDS).
+    bind_workspace(model, workspace.workspace_min_m, workspace.workspace_max_m)
+    if action_mean is None and isinstance(ck, dict) and "action_mean" in ck:
+        action_mean = np.asarray(ck["action_mean"], dtype=np.float32)
+    if action_std is None and isinstance(ck, dict) and "action_std" in ck:
+        action_std = np.asarray(ck["action_std"], dtype=np.float32)
+    if action_mean is None:
+        action_mean = model.action_mean.detach().cpu().numpy().astype(np.float32)
+    if action_std is None:
+        action_std = model.action_std.detach().cpu().numpy().astype(np.float32)
+    mean, std = _validate_action_norm(action_mean, action_std)
+    model.set_action_norm(mean, std)
+    return mean, std
+
+
+def build_lab_dynamics_adapter(
+    workspace: LabWorkspaceSpec,
+    *,
+    checkpoint_path: Path | str | None = None,
+    width: int = 176,
+    action_mean: np.ndarray | None = None,
+    action_std: np.ndarray | None = None,
+    device: str | torch.device = "cuda",
+    freeze: bool = True,
+) -> tuple[SpatialCoarse, np.ndarray, np.ndarray]:
+    """Construct a lab-bound ``SpatialCoarse`` adapter (Contract Update 5).
+
+    Binds ``SpatialCoarse.lo`` and ``vs`` to ``workspace`` at construction AND after every
+    weight load so Deform360 checkpoints never overwrite lab geometry buffers.
+    """
+    dev = torch.device(device)
+    if checkpoint_path is not None:
+        ck_probe = restricted_load_dynamics_checkpoint(checkpoint_path)
+        if isinstance(ck_probe, dict) and isinstance(ck_probe.get("args"), dict) and "width" in ck_probe["args"]:
+            width = int(ck_probe["args"]["width"])
+    model = SpatialCoarse(width=width).to(dev)
+    bind_workspace(model, workspace.workspace_min_m, workspace.workspace_max_m)
+    if checkpoint_path is not None:
+        mean, std = reload_lab_dynamics_weights(
+            model, checkpoint_path, workspace, action_mean=action_mean, action_std=action_std
+        )
+    else:
+        mean_in = np.zeros(ACTION_DIM, dtype=np.float32) if action_mean is None else action_mean
+        std_in = np.ones(ACTION_DIM, dtype=np.float32) if action_std is None else action_std
+        mean, std = _validate_action_norm(mean_in, std_in)
+        model.set_action_norm(mean, std)
+    if freeze:
+        model.eval()
+        for p in model.parameters():
+            p.requires_grad_(False)
+    return model, mean, std
+
+
+def verify_lab_workspace_binding(
+    model: SpatialCoarse,
+    workspace: LabWorkspaceSpec,
+    *,
+    encoder_bounds: tuple[Sequence[float], Sequence[float]] | None = None,
+    test_cell_xyz: tuple[int, int, int] = (8, 19, 13),
+    decoded_cell_xyz_m: Sequence[float] | None = None,
+    atol: float = 1e-5,
+) -> dict[str, object]:
+    """Verify encoder bounds, contact-map peak, gripper loss box, and decoded coordinates (Update 5)."""
+    lo_exp = np.asarray(workspace.workspace_min_m, dtype=np.float64)
+    hi_exp = np.asarray(workspace.workspace_max_m, dtype=np.float64)
+    vs_exp = (hi_exp - lo_exp) / float(GRID)
+
+    lo_actual = model.lo.detach().cpu().numpy().astype(np.float64)
+    vs_actual = model.vs.detach().cpu().numpy().astype(np.float64)
+    if not (np.allclose(lo_actual, lo_exp, atol=atol) and np.allclose(vs_actual, vs_exp, atol=atol)):
+        raise ValueError(
+            f"SpatialCoarse buffers do not match lab workspace: lo={lo_actual} vs {lo_exp}, vs={vs_actual} vs {vs_exp}."
+        )
+
+    if encoder_bounds is not None:
+        enc_lo = np.asarray(encoder_bounds[0], dtype=np.float64)
+        enc_hi = np.asarray(encoder_bounds[1], dtype=np.float64)
+        if not (np.allclose(enc_lo, lo_exp, atol=atol) and np.allclose(enc_hi, hi_exp, atol=atol)):
+            raise ValueError(
+                f"Encoder bounds ({enc_lo}, {enc_hi}) disagree with lab workspace ({lo_exp}, {hi_exp})."
+            )
+
+    cx, cy, cz = (int(test_cell_xyz[0]), int(test_cell_xyz[1]), int(test_cell_xyz[2]))
+    if not (0 <= cx < GRID and 0 <= cy < GRID and 0 <= cz < GRID):
+        raise ValueError(f"test_cell_xyz {test_cell_xyz} outside [0, {GRID}).")
+
+    center_m = lo_exp + (np.array([cx, cy, cz], dtype=np.float64) + 0.5) * vs_exp
+    if decoded_cell_xyz_m is not None:
+        dec_m = np.asarray(decoded_cell_xyz_m, dtype=np.float64)
+        if not np.allclose(dec_m, center_m, atol=atol):
+            raise ValueError(f"Decoded metric coordinate {dec_m} disagrees with box cell center {center_m}.")
+
+    dev = model.lo.device
+    amean = model.action_mean.detach().cpu().numpy().astype(np.float64)
+    astd = model.action_std.detach().cpu().numpy().astype(np.float64)
+    raw_act = np.zeros((1, ACTION_DIM), dtype=np.float64)
+    raw_act[0, 0:3] = center_m
+    raw_act[0, 9] = 0.04
+    raw_act[0, 20] = 1.0
+    raw_act[0, 22] = 1.0
+    norm_act = torch.from_numpy(((raw_act - amean) / astd).astype(np.float32)).to(dev)
+
+    with torch.no_grad():
+        maps = model.spatial_action(norm_act)[0].detach().cpu().numpy()  # (4, Z, Y, X)
+        region = model.gripper_region(norm_act, radius=4)[0].detach().cpu().numpy()  # (Z, Y, X)
+
+    peak_idx = tuple(int(v) for v in np.unravel_index(int(np.argmax(maps[0])), maps[0].shape))
+    if peak_idx != (cz, cy, cx) or not np.isclose(float(maps[0, cz, cy, cx]), 1.0, atol=1e-4):
+        raise ValueError(
+            f"Contact-map peak at {peak_idx} (val={maps[0, cz, cy, cx]:.6f}) disagrees with expected {(cz, cy, cx)}."
+        )
+    if not np.isclose(float(maps[1, cz, cy, cx]), 0.4, atol=1e-4):
+        raise ValueError(f"Opening-modulated contact-map peak {maps[1, cz, cy, cx]:.6f} != 0.4.")
+
+    expected_region = np.zeros((GRID, GRID, GRID), dtype=bool)
+    z0, z1 = max(0, cz - 4), min(GRID, cz + 5)
+    y0, y1 = max(0, cy - 4), min(GRID, cy + 5)
+    x0, x1 = max(0, cx - 4), min(GRID, cx + 5)
+    expected_region[z0:z1, y0:y1, x0:x1] = True
+    if not np.array_equal(region, expected_region):
+        raise ValueError("SpatialCoarse.gripper_region loss box disagrees with lab workspace cell bounds.")
+
+    return {
+        "label": workspace.label,
+        "lo_m": [float(v) for v in lo_actual],
+        "vs_m": [float(v) for v in vs_actual],
+        "contact_peak_zyx": list(peak_idx),
+        "contact_peak_value": float(maps[0, cz, cy, cx]),
+        "gripper_region_voxels": int(region.sum()),
+        "decoded_center_m": [float(v) for v in center_m],
+        "encoder_bounds_checked": encoder_bounds is not None,
+    }
+
+
 def _validate_action_norm(action_mean: np.ndarray, action_std: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     mean = np.asarray(action_mean, dtype=np.float32)
     std = np.asarray(action_std, dtype=np.float32)

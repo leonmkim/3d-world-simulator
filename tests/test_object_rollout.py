@@ -38,21 +38,25 @@ from baseline.rollout import (
     CONTROL_TRUE_HISTORY,
     CheckpointScore,
     HistoryNoiseRecorder,
+    LabWorkspaceSpec,
     METHOD_OPEN_LOOP_ONE_FRAME,
     START_RULE_FIVE_FRAME,
     START_RULE_ONE_FRAME,
     bind_workspace,
+    build_lab_dynamics_adapter,
     check_finite_loss_and_grads,
     load_frozen_dynamics,
     load_seed_controls_file,
     load_seed_latent_file,
     parse_trainer_log,
+    reload_lab_dynamics_weights,
     restricted_load_dynamics_checkpoint,
     run_decoded_persistence,
     run_open_loop_rollout,
     run_true_history_from_file,
     run_true_history_rollout,
     select_final_stage_checkpoint,
+    verify_lab_workspace_binding,
     write_action_trace_tsv,
     write_training_curve_tsv,
 )
@@ -983,3 +987,68 @@ def test_frozen_spatial_coarse_ten_step_rollout_interface_no_optimization(tmp_pa
         assert torch.equal(v_before, model.state_dict()[k])
     trace_path = write_action_trace_tsv(tmp_path / "trace.tsv", res.trace)
     assert len(trace_path.read_text(encoding="utf-8").strip().splitlines()) == 11
+
+
+# ---------------------------------------------------------------------------
+# 9. Update 5 (separate): Lab workspace binding adapter & pre-optimization verification
+# ---------------------------------------------------------------------------
+
+
+def test_update5_lab_workspace_adapter_binds_at_construction_and_after_reload(tmp_path: Path):
+    # Bounds must be frozen without evaluation-object observations.
+    with pytest.raises(ValueError, match="frozen without evaluation-object"):
+        LabWorkspaceSpec(
+            workspace_min_m=(-0.4, -0.3, 0.0),
+            workspace_max_m=(0.4, 0.5, 0.48),
+            frozen_without_eval_objects=False,
+        )
+
+    ws = LabWorkspaceSpec(
+        workspace_min_m=(-0.40, -0.30, 0.00),
+        workspace_max_m=(0.40, 0.50, 0.48),
+        frozen_without_eval_objects=True,
+        label="lab_fixed_50mm_margin",
+    )
+
+    # Save a Deform360 checkpoint whose buffers contain Deform360 BOUNDS.
+    d360_model = SpatialCoarse(width=16)
+    amean = np.linspace(-0.05, 0.05, 23, dtype=np.float32)
+    astd = np.linspace(0.5, 1.5, 23, dtype=np.float32)
+    amean[22], astd[22] = 0.0, 1.0
+    d360_model.set_action_norm(amean, astd)
+    ck_path = tmp_path / "deform360_init.pth"
+    torch.save(
+        dict(
+            model_state_dict=d360_model.state_dict(),
+            action_mean=amean,
+            action_std=astd,
+            args=dict(width=16),
+        ),
+        ck_path,
+    )
+
+    # 1. Construction binding + weight load MUST re-bind lo/vs to lab workspace (not Deform360 BOUNDS).
+    lab_model, loaded_mean, loaded_std = build_lab_dynamics_adapter(
+        ws, checkpoint_path=ck_path, device="cpu", freeze=True
+    )
+    np.testing.assert_allclose(loaded_mean, amean, atol=1e-7)
+    np.testing.assert_allclose(loaded_std, astd, atol=1e-7)
+
+    expected_center = np.array(ws.workspace_min_m) + (np.array([8, 19, 13]) + 0.5) * ws.spacing_m
+    summary = verify_lab_workspace_binding(
+        lab_model,
+        ws,
+        encoder_bounds=(ws.workspace_min_m, ws.workspace_max_m),
+        test_cell_xyz=(8, 19, 13),
+        decoded_cell_xyz_m=expected_center,
+    )
+    assert summary["contact_peak_zyx"] == [13, 19, 8]
+    assert summary["gripper_region_voxels"] == 9 * 9 * 9
+
+    # 2. Explicit reload also re-binds lab lo/vs even when checkpoint holds Deform360 BOUNDS.
+    reload_lab_dynamics_weights(lab_model, ck_path, ws)
+    verify_lab_workspace_binding(lab_model, ws, encoder_bounds=(ws.workspace_min_m, ws.workspace_max_m))
+
+    # 3. Mismatched encoder bounds fail closed before optimization.
+    with pytest.raises(ValueError, match="Encoder bounds"):
+        verify_lab_workspace_binding(lab_model, ws, encoder_bounds=(BOUNDS[0], BOUNDS[1]))
