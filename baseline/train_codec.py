@@ -25,14 +25,18 @@ Follows the executable recipe in ``scripts/train_vae.py`` adapted to object-only
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
+import copy
 import hashlib
 import json
 import os
 import random
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 import lpips
 import numpy as np
@@ -58,6 +62,7 @@ from baseline.episode import (
     EpisodeAccessError,
     EpisodeReader,
     FramePointCloud,
+    RawRenderViewPayload,
     RenderView,
     WorkspaceBounds,
 )
@@ -91,6 +96,10 @@ DEFAULT_RENDER_DEPTH_WEIGHT = 2.0
 DEFAULT_RENDER_OBJ_ALPHA = 9.0
 DEFAULT_RENDER_OBJ_BAND_PX = 10
 DEFAULT_RENDER_BAND_OUTSIDE_VALID = False
+DEFAULT_FAST_LOADER = False
+DEFAULT_CACHE_MB = 4096.0
+DEFAULT_PREFETCH_STEPS = 2
+DEFAULT_DECODE_WORKERS = 4
 
 CURVE_COLUMNS = (
     "attempt_id",
@@ -579,18 +588,437 @@ def pool_valid_depth(gt_depth: torch.Tensor, valid_mask: torch.Tensor, *, gt_min
     return gt
 
 
+def _choose_view_positions(
+    total: int,
+    *,
+    render_views_per_step: int | None,
+    view_draw_seed: int | None,
+) -> tuple[list[int], bool]:
+    if render_views_per_step is None or render_views_per_step <= 0 or render_views_per_step >= total:
+        return list(range(total)), False
+    rng = np.random.default_rng(view_draw_seed)
+    chosen = sorted(int(i) for i in rng.choice(total, size=int(render_views_per_step), replace=False))
+    return chosen, True
+
+
 def _select_views(
     render_views: Sequence[RenderView],
     *,
     render_views_per_step: int | None,
     view_draw_seed: int | None,
 ) -> tuple[list[RenderView], list[int], bool]:
-    total = len(render_views)
-    if render_views_per_step is None or render_views_per_step <= 0 or render_views_per_step >= total:
-        return list(render_views), list(range(total)), False
-    rng = np.random.default_rng(view_draw_seed)
-    chosen = sorted(int(i) for i in rng.choice(total, size=int(render_views_per_step), replace=False))
-    return [render_views[i] for i in chosen], chosen, True
+    chosen, adapted = _choose_view_positions(
+        len(render_views),
+        render_views_per_step=render_views_per_step,
+        view_draw_seed=view_draw_seed,
+    )
+    return [render_views[i] for i in chosen], chosen, adapted
+
+
+@dataclass(frozen=True)
+class PreparedPointInputs:
+    """CPU-prepared point subsamples and normalized arrays for one step."""
+
+    geometry_only: bool
+    empty_support: bool
+    n_sampled: int
+    n_consistency: int
+    pts1: np.ndarray | None
+    xyz1_norm: np.ndarray | None
+    rgb1_signed: np.ndarray | None
+    xyz2_norm: np.ndarray | None
+    rgb2_signed: np.ndarray | None
+
+
+def prepare_point_inputs(
+    frame_points: FramePointCloud,
+    pos_mean: np.ndarray,
+    pos_std: np.ndarray,
+    *,
+    max_points: int,
+    max_consistency_points: int = DEFAULT_MAX_CONSISTENCY_POINTS,
+    sample_seed: int | None = None,
+    consistency_seed: int | None = None,
+    color_transform: ColorTransform | None = None,
+) -> PreparedPointInputs:
+    """Sample, color-transform, and normalize point arrays on CPU (shared by slow and fast paths)."""
+    pm = np.asarray(pos_mean, dtype=np.float32)
+    ps = np.asarray(pos_std, dtype=np.float32)
+    geometry_only = frame_points.rgb_u8 is None
+    pts_in = frame_points.xyz_model_in_bounds
+    rgb_in = frame_points.rgb_u8_in_bounds
+    n_in = int(len(pts_in))
+    if n_in == 0:
+        return PreparedPointInputs(
+            geometry_only=geometry_only,
+            empty_support=True,
+            n_sampled=0,
+            n_consistency=0,
+            pts1=None,
+            xyz1_norm=None,
+            rgb1_signed=None,
+            xyz2_norm=None,
+            rgb2_signed=None,
+        )
+
+    ct = ColorTransform.identity() if (color_transform is None or geometry_only) else color_transform
+    sel1 = sample_point_indices(n_in, int(max_points), seed=sample_seed)
+    pts1 = pts_in[sel1]
+    sel2 = sample_consistency_indices(
+        len(pts1),
+        max_half_points=max_consistency_points,
+        seed=consistency_seed,
+    )
+    pts2 = pts1[sel2]
+    n_sampled = int(len(pts1))
+    n_consistency = int(len(pts2))
+
+    if geometry_only:
+        rgb1_signed = np.zeros((n_sampled, 3), dtype=np.float32)
+        rgb2_signed = np.zeros((n_consistency, 3), dtype=np.float32)
+    else:
+        assert rgb_in is not None
+        rgb1_signed = rgb_u8_to_signed(rgb_in[sel1])
+        if not ct.is_identity:
+            rgb1_signed = ct.apply_rgb_signed_np(rgb1_signed)
+        rgb2_signed = rgb1_signed[sel2]
+
+    xyz1_norm = ((pts1 - pm) / ps).astype(np.float32)
+    xyz2_norm = ((pts2 - pm) / ps).astype(np.float32)
+    return PreparedPointInputs(
+        geometry_only=geometry_only,
+        empty_support=False,
+        n_sampled=n_sampled,
+        n_consistency=n_consistency,
+        pts1=pts1,
+        xyz1_norm=xyz1_norm,
+        rgb1_signed=rgb1_signed,
+        xyz2_norm=xyz2_norm,
+        rgb2_signed=rgb2_signed,
+    )
+
+
+class ByteBudgetLRU:
+    """Thread-safe LRU cache with a strict byte ceiling."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = max(0, int(max_bytes))
+        self._lock = threading.Lock()
+        self._items: OrderedDict[Any, tuple[Any, int]] = OrderedDict()
+        self.current_bytes = 0
+        self.peak_bytes = 0
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+
+    def get(self, key: Any) -> Any | None:
+        if self.max_bytes <= 0:
+            with self._lock:
+                self.misses += 1
+            return None
+        with self._lock:
+            entry = self._items.get(key)
+            if entry is None:
+                self.misses += 1
+                return None
+            self._items.move_to_end(key)
+            self.hits += 1
+            return entry[0]
+
+    def put(self, key: Any, value: Any, nbytes: int) -> bool:
+        nb = max(0, int(nbytes))
+        if self.max_bytes <= 0 or nb > self.max_bytes:
+            return False
+        with self._lock:
+            old = self._items.pop(key, None)
+            if old is not None:
+                self.current_bytes -= old[1]
+            while self._items and (self.current_bytes + nb > self.max_bytes):
+                _, (_, evicted_nb) = self._items.popitem(last=False)
+                self.current_bytes -= evicted_nb
+                self.evictions += 1
+            self._items[key] = (value, nb)
+            self.current_bytes += nb
+            if self.current_bytes > self.peak_bytes:
+                self.peak_bytes = self.current_bytes
+            return True
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "max_bytes": self.max_bytes,
+                "current_bytes": self.current_bytes,
+                "peak_bytes": self.peak_bytes,
+                "entries": len(self._items),
+                "hits": self.hits,
+                "misses": self.misses,
+                "evictions": self.evictions,
+            }
+
+
+@dataclass(frozen=True)
+class StepSpec:
+    """Deterministic per-step draw specification plus exact post-step RNG/sampler snapshots."""
+
+    epoch_step: int
+    ds_idx: int
+    pass_index: int
+    pass_pos: int
+    sample_seed: int
+    consistency_seed: int
+    noise_seed: int
+    view_draw_seed: int
+    seed_choice_seed: int
+    color_transform: ColorTransform | None
+    post_step_rng_state: dict[str, Any]
+    post_step_sampler_state: dict[str, int]
+
+
+@dataclass(frozen=True)
+class PreparedStep:
+    """Fully prepared CPU inputs for one training or validation step."""
+
+    spec: StepSpec
+    recording_id: str
+    frame_points: FramePointCloud
+    prepared_points: PreparedPointInputs
+    selected_views: list[RenderView]
+    total_available_views: int
+    sampled_view_indices: list[int]
+    view_sampling_adaptation: bool
+
+
+def plan_step_spec(
+    ep_step: int,
+    frame_sampler: FramePassSampler,
+    step_rng: np.random.Generator,
+    *,
+    color_aug: bool = False,
+) -> StepSpec:
+    """Advance ``frame_sampler`` and ``step_rng`` in exact training order and snapshot post-step states."""
+    ds_idx, pass_index, pass_pos = frame_sampler.next()
+    sample_seed = int(step_rng.integers(0, 2**31 - 1))
+    consistency_seed = int(step_rng.integers(0, 2**31 - 1))
+    noise_seed = int(step_rng.integers(0, 2**31 - 1))
+    view_draw_seed = int(step_rng.integers(0, 2**31 - 1))
+    seed_choice_seed = int(step_rng.integers(0, 2**31 - 1))
+    ct = ColorTransform.from_seed(int(step_rng.integers(0, 2**31 - 1))) if color_aug else None
+    return StepSpec(
+        epoch_step=int(ep_step),
+        ds_idx=int(ds_idx),
+        pass_index=int(pass_index),
+        pass_pos=int(pass_pos),
+        sample_seed=sample_seed,
+        consistency_seed=consistency_seed,
+        noise_seed=noise_seed,
+        view_draw_seed=view_draw_seed,
+        seed_choice_seed=seed_choice_seed,
+        color_transform=ct,
+        post_step_rng_state=copy.deepcopy(_to_primitive(step_rng.bit_generator.state)),
+        post_step_sampler_state=frame_sampler.state_dict(),
+    )
+
+
+class FastEpisodeLoader:
+    """Opt-in bit-identical fast data loader with selected-view decoding, bounded LRU cache, and parallel PNG decode.
+
+    Caches compact in-bounds points (~9.5 MB/frame) and compressed per-view PNG/depth payloads
+    (~2.0 MB/frame across 36 views) under a strict byte budget, skips view reads/decodes in Phase A,
+    decodes only drawn views in Phases B/C, and parallelizes PNG decoding across worker threads.
+    """
+
+    def __init__(
+        self,
+        dataset: ObjectEpisodeDataset,
+        *,
+        cache_mb: float = DEFAULT_CACHE_MB,
+        decode_workers: int = DEFAULT_DECODE_WORKERS,
+        cache: ByteBudgetLRU | None = None,
+        cache_namespace: str = "train",
+    ) -> None:
+        self.dataset = dataset
+        self.cache = (
+            cache
+            if cache is not None
+            else ByteBudgetLRU(int(round(max(0.0, float(cache_mb)) * 1024.0 * 1024.0)))
+        )
+        self.cache_namespace = str(cache_namespace)
+        self.decode_workers = max(1, int(decode_workers))
+        self._decode_pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=self.decode_workers, thread_name_prefix="wsim_decode")
+            if self.decode_workers > 1
+            else None
+        )
+
+    def close(self) -> None:
+        if self._decode_pool is not None:
+            self._decode_pool.shutdown(wait=True, cancel_futures=True)
+            self._decode_pool = None
+
+    def __enter__(self) -> "FastEpisodeLoader":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def get_frame_points(self, ds_idx: int) -> tuple[FramePointCloud, EpisodeReader]:
+        ei, slot = self.dataset.index[int(ds_idx)]
+        reader = self.dataset.readers[ei]
+        key = (self.cache_namespace, "pts", ei, slot)
+        pts = self.cache.get(key)
+        if pts is None:
+            pts = reader.read_frame_points(slot, include_aux=False, compact_in_bounds=True)
+            self.cache.put(key, pts, pts.compact_nbytes)
+        return pts, reader
+
+    def get_selected_render_views(
+        self,
+        ds_idx: int,
+        *,
+        need_views: bool,
+        render_views_per_step: int | None,
+        view_draw_seed: int | None,
+    ) -> tuple[list[RenderView], int, list[int], bool]:
+        ei, slot = self.dataset.index[int(ds_idx)]
+        reader = self.dataset.readers[ei]
+        avail_cams = reader.available_camera_indices(slot)
+        total_avail = len(avail_cams)
+        if not need_views or total_avail == 0:
+            return [], total_avail, [], False
+
+        chosen_pos, adapted = _choose_view_positions(
+            total_avail,
+            render_views_per_step=render_views_per_step,
+            view_draw_seed=view_draw_seed,
+        )
+        chosen_cams = [avail_cams[i] for i in chosen_pos]
+        raws: list[RawRenderViewPayload] = []
+        for cam_idx in chosen_cams:
+            key = (self.cache_namespace, "view_raw", ei, slot, cam_idx)
+            raw = self.cache.get(key)
+            if raw is None:
+                raw = reader.read_raw_render_view(slot, cam_idx)
+                self.cache.put(key, raw, raw.nbytes)
+            raws.append(raw)
+
+        if self._decode_pool is not None and len(raws) > 1:
+            views = list(self._decode_pool.map(reader.decode_raw_render_view, raws))
+        else:
+            views = [reader.decode_raw_render_view(raw) for raw in raws]
+        return views, total_avail, chosen_pos, adapted
+
+    def prepare_step(
+        self,
+        spec: StepSpec,
+        *,
+        phase: PhaseState,
+        train: bool,
+        pos_mean: np.ndarray,
+        pos_std: np.ndarray,
+        max_points: int,
+        max_consistency_points: int = DEFAULT_MAX_CONSISTENCY_POINTS,
+        render_views_per_step: int | None = None,
+    ) -> PreparedStep:
+        pts, reader = self.get_frame_points(spec.ds_idx)
+        prepared_pts = prepare_point_inputs(
+            pts,
+            pos_mean,
+            pos_std,
+            max_points=max_points,
+            max_consistency_points=max_consistency_points,
+            sample_seed=spec.sample_seed,
+            consistency_seed=spec.consistency_seed,
+            color_transform=spec.color_transform,
+        )
+        selected_views, total_avail, sampled_indices, adapted = self.get_selected_render_views(
+            spec.ds_idx,
+            need_views=bool(phase.seed_active),
+            render_views_per_step=(render_views_per_step if train else None),
+            view_draw_seed=spec.view_draw_seed,
+        )
+        return PreparedStep(
+            spec=spec,
+            recording_id=reader.header.recording_id,
+            frame_points=pts,
+            prepared_points=prepared_pts,
+            selected_views=selected_views,
+            total_available_views=total_avail,
+            sampled_view_indices=sampled_indices,
+            view_sampling_adaptation=adapted,
+        )
+
+
+def iter_epoch_prepared_steps(
+    loader: FastEpisodeLoader,
+    *,
+    ep_start_step: int,
+    iters: int,
+    frame_sampler: FramePassSampler,
+    step_rng: np.random.Generator,
+    phase: PhaseState,
+    pos_mean: np.ndarray,
+    pos_std: np.ndarray,
+    max_points: int,
+    color_aug: bool,
+    render_views_per_step: int | None,
+    prefetch_steps: int = DEFAULT_PREFETCH_STEPS,
+    max_consistency_points: int = DEFAULT_MAX_CONSISTENCY_POINTS,
+) -> Iterator[PreparedStep]:
+    """Yield ``PreparedStep`` objects for ``range(ep_start_step, iters)``, optionally prefetched on a background thread.
+
+    Main thread deterministically advances ``frame_sampler`` and ``step_rng`` strictly within this epoch
+    and snapshots exact post-step states on every ``StepSpec`` so checkpoint resume stays bit-identical.
+    """
+    depth = max(0, int(prefetch_steps))
+    if depth == 0:
+        for ep_step in range(ep_start_step, iters):
+            spec = plan_step_spec(ep_step, frame_sampler, step_rng, color_aug=color_aug)
+            yield loader.prepare_step(
+                spec,
+                phase=phase,
+                train=True,
+                pos_mean=pos_mean,
+                pos_std=pos_std,
+                max_points=max_points,
+                max_consistency_points=max_consistency_points,
+                render_views_per_step=render_views_per_step,
+            )
+        return
+
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wsim_prefetch")
+    pending: deque[Future[PreparedStep]] = deque()
+    next_plan = ep_start_step
+
+    def _enqueue() -> None:
+        nonlocal next_plan
+        spec = plan_step_spec(next_plan, frame_sampler, step_rng, color_aug=color_aug)
+        next_plan += 1
+        pending.append(
+            pool.submit(
+                loader.prepare_step,
+                spec,
+                phase=phase,
+                train=True,
+                pos_mean=pos_mean,
+                pos_std=pos_std,
+                max_points=max_points,
+                max_consistency_points=max_consistency_points,
+                render_views_per_step=render_views_per_step,
+            )
+        )
+
+    try:
+        while next_plan < iters and len(pending) < depth:
+            _enqueue()
+        while pending:
+            fut = pending.popleft()
+            if next_plan < iters:
+                _enqueue()
+            yield fut.result()
+    finally:
+        for fut in pending:
+            fut.cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def compute_step_loss(
@@ -620,6 +1048,8 @@ def compute_step_loss(
     max_consistency_points: int = DEFAULT_MAX_CONSISTENCY_POINTS,
     max_seeds: int | None = None,
     latent_noise_max: float = DEFAULT_LATENT_NOISE_MAX,
+    prepared_points: PreparedPointInputs | None = None,
+    preselected_views: tuple[Sequence[RenderView], int, list[int], bool] | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Compute one batch-size-1 full-precision object-only loss step.
 
@@ -633,12 +1063,23 @@ def compute_step_loss(
     nx_f, ny_f, nz_f = codec.grid_shapes[-1]
     vsize = codec.spacing_fine
 
-    geometry_only = frame_points.rgb_u8 is None
-    pts_in = frame_points.xyz_model_in_bounds
-    rgb_in = frame_points.rgb_u8_in_bounds
-    n_in = int(len(pts_in))
-    empty_support = n_in == 0
-
+    limit = codec.cfg.max_points if max_points is None else int(max_points)
+    prep = (
+        prepared_points
+        if prepared_points is not None
+        else prepare_point_inputs(
+            frame_points,
+            pm,
+            ps,
+            max_points=limit,
+            max_consistency_points=max_consistency_points,
+            sample_seed=sample_seed,
+            consistency_seed=consistency_seed,
+            color_transform=color_transform,
+        )
+    )
+    geometry_only = prep.geometry_only
+    empty_support = prep.empty_support
     ct = ColorTransform.identity() if (color_transform is None or geometry_only) else color_transform
 
     if empty_support:
@@ -650,36 +1091,21 @@ def compute_step_loss(
         n_sampled = 0
         n_consistency = 0
     else:
-        limit = codec.cfg.max_points if max_points is None else int(max_points)
-        sel1 = sample_point_indices(n_in, limit, seed=sample_seed)
-        pts1 = pts_in[sel1]
-        sel2 = sample_consistency_indices(
-            len(pts1),
-            max_half_points=max_consistency_points,
-            seed=consistency_seed,
+        assert (
+            prep.pts1 is not None
+            and prep.xyz1_norm is not None
+            and prep.rgb1_signed is not None
+            and prep.xyz2_norm is not None
+            and prep.rgb2_signed is not None
         )
-        pts2 = pts1[sel2]
-        n_sampled = int(len(pts1))
-        n_consistency = int(len(pts2))
+        n_sampled = prep.n_sampled
+        n_consistency = prep.n_consistency
 
-        if geometry_only:
-            rgb1_signed = np.zeros((n_sampled, 3), dtype=np.float32)
-            rgb2_signed = np.zeros((n_consistency, 3), dtype=np.float32)
-        else:
-            assert rgb_in is not None
-            rgb1_signed = rgb_u8_to_signed(rgb_in[sel1])
-            if not ct.is_identity:
-                rgb1_signed = ct.apply_rgb_signed_np(rgb1_signed)
-            rgb2_signed = rgb1_signed[sel2]
-
-        xyz1_norm = ((pts1 - pm) / ps).astype(np.float32)
-        xyz2_norm = ((pts2 - pm) / ps).astype(np.float32)
-
-        xyz1_t = torch.from_numpy(xyz1_norm[None]).to(device)
-        rgb1_signed_t = torch.from_numpy(rgb1_signed[None]).to(device)
-        xyz2_t = torch.from_numpy(xyz2_norm[None]).to(device)
-        rgb2_signed_t = torch.from_numpy(rgb2_signed[None]).to(device)
-        xyz1_model_t = torch.from_numpy(pts1[None]).to(device)
+        xyz1_t = torch.from_numpy(prep.xyz1_norm[None]).to(device)
+        rgb1_signed_t = torch.from_numpy(prep.rgb1_signed[None]).to(device)
+        xyz2_t = torch.from_numpy(prep.xyz2_norm[None]).to(device)
+        rgb2_signed_t = torch.from_numpy(prep.rgb2_signed[None]).to(device)
+        xyz1_model_t = torch.from_numpy(prep.pts1[None]).to(device)
 
         if phase.vae_frozen:
             with torch.no_grad():
@@ -826,11 +1252,16 @@ def compute_step_loss(
                 "quat": r["quat"].reshape(-1, 4),
             }
 
-            selected_views, sampled_view_indices, view_sampling_adaptation = _select_views(
-                render_views,
-                render_views_per_step=render_views_per_step if train else None,
-                view_draw_seed=view_draw_seed,
-            )
+            if preselected_views is not None:
+                selected_views = list(preselected_views[0])
+                sampled_view_indices = list(preselected_views[2])
+                view_sampling_adaptation = bool(preselected_views[3])
+            else:
+                selected_views, sampled_view_indices, view_sampling_adaptation = _select_views(
+                    render_views,
+                    render_views_per_step=render_views_per_step if train else None,
+                    view_draw_seed=view_draw_seed,
+                )
             sampled_view_names = [v.name for v in selected_views]
 
             rcams: list[dict[str, Any]] = []
@@ -922,7 +1353,7 @@ def compute_step_loss(
         "n_seeds_observed": n_seeds_observed,
         "n_seeds_union": n_seeds_union,
         "n_gaussians": n_gaussians,
-        "total_available_views": len(render_views),
+        "total_available_views": int(preselected_views[1]) if preselected_views is not None else len(render_views),
         "n_render_views": n_render_views,
         "n_depth_views": n_depth_views,
         "view_sampling_adaptation": view_sampling_adaptation,
@@ -985,6 +1416,10 @@ class TrainConfig:
     max_nonfinite_steps: int = 1
     color_aug: bool = False
     seed: int = 1701
+    fast_loader: bool = DEFAULT_FAST_LOADER
+    cache_mb: float = DEFAULT_CACHE_MB
+    prefetch_steps: int = DEFAULT_PREFETCH_STEPS
+    decode_workers: int = DEFAULT_DECODE_WORKERS
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1007,6 +1442,9 @@ def _to_primitive(obj: Any) -> Any:
 def capture_rng_state(
     step_rng: np.random.Generator | None = None,
     frame_sampler: FramePassSampler | None = None,
+    *,
+    step_rng_state_override: dict[str, Any] | None = None,
+    frame_sampler_state_override: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Capture RNG and frame-pass sampler states as primitives compatible with ``weights_only=True``."""
     py_ver, py_inner, py_gauss = random.getstate()
@@ -1016,9 +1454,13 @@ def capture_rng_state(
     }
     if torch.cuda.is_available():
         state["torch_cuda"] = torch.cuda.get_rng_state()
-    if step_rng is not None:
+    if step_rng_state_override is not None:
+        state["numpy_step_rng"] = copy.deepcopy(step_rng_state_override)
+    elif step_rng is not None:
         state["numpy_step_rng"] = _to_primitive(step_rng.bit_generator.state)
-    if frame_sampler is not None:
+    if frame_sampler_state_override is not None:
+        state["frame_sampler"] = dict(frame_sampler_state_override)
+    elif frame_sampler is not None:
         state["frame_sampler"] = frame_sampler.state_dict()
     return state
 
@@ -1118,6 +1560,8 @@ def save_checkpoint(
     completed_epoch: bool = True,
     step_rng: np.random.Generator | None = None,
     frame_sampler: FramePassSampler | None = None,
+    step_rng_state_override: dict[str, Any] | None = None,
+    frame_sampler_state_override: dict[str, int] | None = None,
     require_finite: bool = True,
 ) -> Path:
     """Atomically write a resumable, ``weights_only=True``-compatible checkpoint."""
@@ -1142,7 +1586,12 @@ def save_checkpoint(
         "best_val_loss": float(best_val_loss),
         "pos_mean": [float(v) for v in np.asarray(pos_mean, dtype=np.float32).reshape(3)],
         "pos_std": [float(v) for v in np.asarray(pos_std, dtype=np.float32).reshape(3)],
-        "rng_state": capture_rng_state(step_rng, frame_sampler=frame_sampler),
+        "rng_state": capture_rng_state(
+            step_rng,
+            frame_sampler=frame_sampler,
+            step_rng_state_override=step_rng_state_override,
+            frame_sampler_state_override=frame_sampler_state_override,
+        ),
     }
     torch.save(payload, tmp)
     os.replace(tmp, dst)
@@ -1481,233 +1930,376 @@ def train_loop(
         val_loss = float("inf")
         consecutive_nonfinite = 0
 
-        for epoch in range(start_epoch, train_cfg.n_epochs):
-            phase = phase_schedule(epoch, phase_a=train_cfg.phase_a, phase_b=train_cfg.phase_b)
-            apply_phase_freeze(codec, phase, train=True)
-            ep_start_step = start_epoch_step if epoch == start_epoch else 0
-            start_epoch_step = 0
-
-            ep_t0 = time.perf_counter()
-            update_times: list[float] = []
-            train_losses: list[float] = []
-
-            for ep_step in range(ep_start_step, train_cfg.iters):
-                t0 = time.perf_counter()
-                ds_idx, pass_index, pass_pos = frame_sampler.next()
-                sample_seed = int(step_rng.integers(0, 2**31 - 1))
-                consistency_seed = int(step_rng.integers(0, 2**31 - 1))
-                noise_seed = int(step_rng.integers(0, 2**31 - 1))
-                view_draw_seed = int(step_rng.integers(0, 2**31 - 1))
-                seed_choice_seed = int(step_rng.integers(0, 2**31 - 1))
-
-                pts, views, reader_step = train_ds.get_frame(ds_idx)
-                ct = ColorTransform.from_seed(int(step_rng.integers(0, 2**31 - 1))) if train_cfg.color_aug else None
-
-                loss, comp = compute_step_loss(
-                    codec,
-                    pts,
-                    views,
-                    pos_mean,
-                    pos_std,
-                    phase,
-                    train=True,
-                    lpips_fn=lpips_fn,
-                    lpips_label=lpips_label,
-                    color_transform=ct,
-                    sample_seed=sample_seed,
-                    consistency_seed=consistency_seed,
-                    noise_seed=noise_seed,
-                    view_draw_seed=view_draw_seed,
-                    seed_choice_seed=seed_choice_seed,
-                    render_views_per_step=train_cfg.render_views_per_step,
-                    render_obj_alpha=train_cfg.render_obj_alpha,
-                    render_obj_band_px=train_cfg.render_obj_band_px,
-                    latent_noise_max=train_cfg.latent_noise_max,
+        train_loader: FastEpisodeLoader | None = None
+        val_loader: FastEpisodeLoader | None = None
+        if train_cfg.fast_loader:
+            train_loader = FastEpisodeLoader(
+                train_ds,
+                cache_mb=train_cfg.cache_mb,
+                decode_workers=train_cfg.decode_workers,
+            )
+            val_loader = (
+                train_loader
+                if val_same_as_train
+                else FastEpisodeLoader(
+                    val_ds,
+                    cache_mb=train_cfg.cache_mb,
+                    decode_workers=train_cfg.decode_workers,
+                    cache=train_loader.cache,
+                    cache_namespace="val",
                 )
+            )
 
-                stepped = False
-                loss_finite = bool(torch.isfinite(loss.detach()).all())
-                grad_finite = True
-                grad_norm = 0.0
+        try:
+            for epoch in range(start_epoch, train_cfg.n_epochs):
+                phase = phase_schedule(epoch, phase_a=train_cfg.phase_a, phase_b=train_cfg.phase_b)
+                apply_phase_freeze(codec, phase, train=True)
+                ep_start_step = start_epoch_step if epoch == start_epoch else 0
+                start_epoch_step = 0
 
-                if loss.requires_grad:
-                    if loss_finite:
-                        optimizer.zero_grad(set_to_none=True)
-                        loss.backward()
-                        active_params = [
-                            p
-                            for g in optimizer.param_groups
-                            for p in g["params"]
-                            if p.requires_grad and p.grad is not None
-                        ]
-                        loss_finite, grad_finite, grad_norm = check_step_finite(
-                            loss, comp, active_params, train_cfg.grad_clip
-                        )
-                        if loss_finite and grad_finite:
-                            optimizer.step()
-                            stepped = True
-                            consecutive_nonfinite = 0
-                        else:
-                            optimizer.zero_grad(set_to_none=True)
-                            consecutive_nonfinite += 1
-                    else:
-                        optimizer.zero_grad(set_to_none=True)
-                        grad_finite = False
-                        consecutive_nonfinite += 1
+                ep_t0 = time.perf_counter()
+                update_times: list[float] = []
+                train_losses: list[float] = []
+
+                if train_loader is not None:
+                    step_iter = iter_epoch_prepared_steps(
+                        train_loader,
+                        ep_start_step=ep_start_step,
+                        iters=train_cfg.iters,
+                        frame_sampler=frame_sampler,
+                        step_rng=step_rng,
+                        phase=phase,
+                        pos_mean=pos_mean,
+                        pos_std=pos_std,
+                        max_points=codec.cfg.max_points,
+                        color_aug=train_cfg.color_aug,
+                        render_views_per_step=train_cfg.render_views_per_step,
+                        prefetch_steps=train_cfg.prefetch_steps,
+                    )
                 else:
-                    # Empty head during Phase B (frozen VAE): no trainable loss terms on this step.
-                    if not loss_finite:
-                        consecutive_nonfinite += 1
+                    step_iter = None
 
-                if torch.cuda.is_available() and str(device).startswith("cuda"):
-                    torch.cuda.synchronize()
-                dt = time.perf_counter() - t0
-                update_times.append(dt)
-                train_losses.append(float(comp["total"]))
-                global_step += 1
+                try:
+                    for ep_step in range(ep_start_step, train_cfg.iters):
+                        t0 = time.perf_counter()
+                        post_rng_override: dict[str, Any] | None = None
+                        post_sampler_override: dict[str, int] | None = None
+                        if step_iter is not None:
+                            prepared = next(step_iter)
+                            spec = prepared.spec
+                            ds_idx = spec.ds_idx
+                            pass_index = spec.pass_index
+                            pass_pos = spec.pass_pos
+                            sample_seed = spec.sample_seed
+                            consistency_seed = spec.consistency_seed
+                            noise_seed = spec.noise_seed
+                            view_draw_seed = spec.view_draw_seed
+                            seed_choice_seed = spec.seed_choice_seed
+                            ct = spec.color_transform
+                            pts = prepared.frame_points
+                            views = prepared.selected_views
+                            recording_id_step = prepared.recording_id
+                            post_rng_override = spec.post_step_rng_state
+                            post_sampler_override = spec.post_step_sampler_state
+                            loss, comp = compute_step_loss(
+                                codec,
+                                pts,
+                                views,
+                                pos_mean,
+                                pos_std,
+                                phase,
+                                train=True,
+                                lpips_fn=lpips_fn,
+                                lpips_label=lpips_label,
+                                color_transform=ct,
+                                sample_seed=sample_seed,
+                                consistency_seed=consistency_seed,
+                                noise_seed=noise_seed,
+                                view_draw_seed=view_draw_seed,
+                                seed_choice_seed=seed_choice_seed,
+                                render_views_per_step=train_cfg.render_views_per_step,
+                                render_obj_alpha=train_cfg.render_obj_alpha,
+                                render_obj_band_px=train_cfg.render_obj_band_px,
+                                latent_noise_max=train_cfg.latent_noise_max,
+                                prepared_points=prepared.prepared_points,
+                                preselected_views=(
+                                    prepared.selected_views,
+                                    prepared.total_available_views,
+                                    prepared.sampled_view_indices,
+                                    prepared.view_sampling_adaptation,
+                                ),
+                            )
+                        else:
+                            ds_idx, pass_index, pass_pos = frame_sampler.next()
+                            sample_seed = int(step_rng.integers(0, 2**31 - 1))
+                            consistency_seed = int(step_rng.integers(0, 2**31 - 1))
+                            noise_seed = int(step_rng.integers(0, 2**31 - 1))
+                            view_draw_seed = int(step_rng.integers(0, 2**31 - 1))
+                            seed_choice_seed = int(step_rng.integers(0, 2**31 - 1))
 
-                step_record = {
-                    **comp,
+                            pts, views, reader_step = train_ds.get_frame(ds_idx)
+                            recording_id_step = reader_step.header.recording_id
+                            ct = (
+                                ColorTransform.from_seed(int(step_rng.integers(0, 2**31 - 1)))
+                                if train_cfg.color_aug
+                                else None
+                            )
+
+                            loss, comp = compute_step_loss(
+                                codec,
+                                pts,
+                                views,
+                                pos_mean,
+                                pos_std,
+                                phase,
+                                train=True,
+                                lpips_fn=lpips_fn,
+                                lpips_label=lpips_label,
+                                color_transform=ct,
+                                sample_seed=sample_seed,
+                                consistency_seed=consistency_seed,
+                                noise_seed=noise_seed,
+                                view_draw_seed=view_draw_seed,
+                                seed_choice_seed=seed_choice_seed,
+                                render_views_per_step=train_cfg.render_views_per_step,
+                                render_obj_alpha=train_cfg.render_obj_alpha,
+                                render_obj_band_px=train_cfg.render_obj_band_px,
+                                latent_noise_max=train_cfg.latent_noise_max,
+                            )
+
+                        stepped = False
+                        loss_finite = bool(torch.isfinite(loss.detach()).all())
+                        grad_finite = True
+                        grad_norm = 0.0
+
+                        if loss.requires_grad:
+                            if loss_finite:
+                                optimizer.zero_grad(set_to_none=True)
+                                loss.backward()
+                                active_params = [
+                                    p
+                                    for g in optimizer.param_groups
+                                    for p in g["params"]
+                                    if p.requires_grad and p.grad is not None
+                                ]
+                                loss_finite, grad_finite, grad_norm = check_step_finite(
+                                    loss, comp, active_params, train_cfg.grad_clip
+                                )
+                                if loss_finite and grad_finite:
+                                    optimizer.step()
+                                    stepped = True
+                                    consecutive_nonfinite = 0
+                                else:
+                                    optimizer.zero_grad(set_to_none=True)
+                                    consecutive_nonfinite += 1
+                            else:
+                                optimizer.zero_grad(set_to_none=True)
+                                grad_finite = False
+                                consecutive_nonfinite += 1
+                        else:
+                            # Empty head during Phase B (frozen VAE): no trainable loss terms on this step.
+                            if not loss_finite:
+                                consecutive_nonfinite += 1
+
+                        if torch.cuda.is_available() and str(device).startswith("cuda"):
+                            torch.cuda.synchronize()
+                        dt = time.perf_counter() - t0
+                        update_times.append(dt)
+                        train_losses.append(float(comp["total"]))
+                        global_step += 1
+
+                        step_record = {
+                            **comp,
+                            "attempt_id": resolved_attempt_id,
+                            "epoch": epoch,
+                            "epoch_step": ep_step,
+                            "global_step": global_step,
+                            "ds_idx": ds_idx,
+                            "recording_id": recording_id_step,
+                            "frame_index": int(pts.frame_index),
+                            "pass_index": int(pass_index),
+                            "pass_pos": int(pass_pos),
+                            "lr": float(optimizer.param_groups[0]["lr"]),
+                            "grad_norm": float(grad_norm),
+                            "loss_finite": loss_finite,
+                            "grad_finite": grad_finite,
+                            "stepped": stepped,
+                            "update_time_s": float(dt),
+                        }
+                        append_curve_row(curve_path, step_record)
+                        if on_update_hook is not None:
+                            on_update_hook(step_record)
+                        with open(out / "updates.jsonl", "a", encoding="utf-8") as uf:
+                            uf.write(json.dumps(step_record) + "\n")
+
+                        if consecutive_nonfinite >= train_cfg.max_nonfinite_steps:
+                            raise RuntimeError(
+                                f"Stopping training at global_step={global_step} (epoch={epoch}, ep_step={ep_step}): "
+                                f"non-finite loss/grad detected (loss_finite={loss_finite}, grad_finite={grad_finite}, "
+                                f"grad_norm={grad_norm}). Last valid checkpoint preserved at {ckpt_dir / 'last_valid.pth'}."
+                            )
+
+                        if train_cfg.checkpoint_every_updates > 0 and (
+                            global_step % train_cfg.checkpoint_every_updates == 0
+                        ):
+                            if parameters_are_finite(codec):
+                                save_checkpoint(
+                                    ckpt_dir / "last_valid.pth",
+                                    codec,
+                                    optimizer,
+                                    scheduler,
+                                    epoch=epoch,
+                                    epoch_step=ep_step,
+                                    global_step=global_step,
+                                    best_val_loss=best_val,
+                                    pos_mean=pos_mean,
+                                    pos_std=pos_std,
+                                    train_cfg=train_cfg,
+                                    completed_epoch=False,
+                                    step_rng=step_rng,
+                                    frame_sampler=frame_sampler,
+                                    step_rng_state_override=post_rng_override,
+                                    frame_sampler_state_override=post_sampler_override,
+                                )
+                                save_checkpoint(
+                                    ckpt_dir / "latest.pth",
+                                    codec,
+                                    optimizer,
+                                    scheduler,
+                                    epoch=epoch,
+                                    epoch_step=ep_step,
+                                    global_step=global_step,
+                                    best_val_loss=best_val,
+                                    pos_mean=pos_mean,
+                                    pos_std=pos_std,
+                                    train_cfg=train_cfg,
+                                    completed_epoch=False,
+                                    step_rng=step_rng,
+                                    frame_sampler=frame_sampler,
+                                    step_rng_state_override=post_rng_override,
+                                    frame_sampler_state_override=post_sampler_override,
+                                )
+                finally:
+                    if step_iter is not None:
+                        step_iter.close()
+
+                scheduler.step()
+                ep_time = time.perf_counter() - ep_t0
+
+                if epoch == start_epoch or epoch % train_cfg.val_interval == 0 or epoch == train_cfg.n_epochs - 1:
+                    val_phase = PhaseState(
+                        epoch=epoch,
+                        name=phase.name,
+                        seed_active=True,
+                        vae_frozen=True,
+                        particle_weight=phase.particle_weight if phase.seed_active else 1.0,
+                    )
+                    apply_phase_freeze(codec, val_phase, train=False)
+                    val_losses: list[float] = []
+                    with torch.no_grad():
+                        n_val = min(train_cfg.val_iters, len(val_ds))
+                        for vi in range(n_val):
+                            if val_loader is not None:
+                                vpts, _ = val_loader.get_frame_points(vi)
+                                vviews, v_total_avail, v_sampled_idx, v_adapted = val_loader.get_selected_render_views(
+                                    vi,
+                                    need_views=True,
+                                    render_views_per_step=None,
+                                    view_draw_seed=None,
+                                )
+                                vprep = prepare_point_inputs(
+                                    vpts,
+                                    pos_mean,
+                                    pos_std,
+                                    max_points=codec.cfg.max_points,
+                                    sample_seed=vi,
+                                    consistency_seed=10_000 + vi,
+                                )
+                                _, vcomp = compute_step_loss(
+                                    codec,
+                                    vpts,
+                                    vviews,
+                                    pos_mean,
+                                    pos_std,
+                                    val_phase,
+                                    train=False,
+                                    lpips_fn=lpips_fn,
+                                    lpips_label=lpips_label,
+                                    sample_seed=vi,
+                                    consistency_seed=10_000 + vi,
+                                    render_obj_alpha=train_cfg.render_obj_alpha,
+                                    render_obj_band_px=train_cfg.render_obj_band_px,
+                                    prepared_points=vprep,
+                                    preselected_views=(vviews, v_total_avail, v_sampled_idx, v_adapted),
+                                )
+                            else:
+                                vpts, vviews, _ = val_ds.get_frame(vi)
+                                _, vcomp = compute_step_loss(
+                                    codec,
+                                    vpts,
+                                    vviews,
+                                    pos_mean,
+                                    pos_std,
+                                    val_phase,
+                                    train=False,
+                                    lpips_fn=lpips_fn,
+                                    lpips_label=lpips_label,
+                                    sample_seed=vi,
+                                    consistency_seed=10_000 + vi,
+                                    render_obj_alpha=train_cfg.render_obj_alpha,
+                                    render_obj_band_px=train_cfg.render_obj_band_px,
+                                )
+                            val_losses.append(float(vcomp["total"]))
+                    val_loss = float(np.mean(val_losses)) if val_losses else float("inf")
+
+                mean_train = float(np.mean(train_losses)) if train_losses else float("nan")
+                mean_dt = float(np.mean(update_times)) if update_times else float("nan")
+                med_dt = float(np.median(update_times)) if update_times else float("nan")
+                summary = {
                     "attempt_id": resolved_attempt_id,
                     "epoch": epoch,
-                    "epoch_step": ep_step,
                     "global_step": global_step,
-                    "ds_idx": ds_idx,
-                    "recording_id": reader_step.header.recording_id,
-                    "frame_index": int(pts.frame_index),
-                    "pass_index": int(pass_index),
-                    "pass_pos": int(pass_pos),
+                    "phase": phase.name,
+                    "train": mean_train,
+                    "val": val_loss,
                     "lr": float(optimizer.param_groups[0]["lr"]),
-                    "grad_norm": float(grad_norm),
-                    "loss_finite": loss_finite,
-                    "grad_finite": grad_finite,
-                    "stepped": stepped,
-                    "update_time_s": float(dt),
+                    "mean_update_time_s": mean_dt,
+                    "median_update_time_s": med_dt,
+                    "epoch_time_s": float(ep_time),
+                    "lpips_label": lpips_label,
                 }
-                append_curve_row(curve_path, step_record)
-                if on_update_hook is not None:
-                    on_update_hook(step_record)
-                with open(out / "updates.jsonl", "a", encoding="utf-8") as uf:
-                    uf.write(json.dumps(step_record) + "\n")
-
-                if consecutive_nonfinite >= train_cfg.max_nonfinite_steps:
-                    raise RuntimeError(
-                        f"Stopping training at global_step={global_step} (epoch={epoch}, ep_step={ep_step}): "
-                        f"non-finite loss/grad detected (loss_finite={loss_finite}, grad_finite={grad_finite}, "
-                        f"grad_norm={grad_norm}). Last valid checkpoint preserved at {ckpt_dir / 'last_valid.pth'}."
-                    )
-
-                if train_cfg.checkpoint_every_updates > 0 and (global_step % train_cfg.checkpoint_every_updates == 0):
-                    if parameters_are_finite(codec):
-                        save_checkpoint(
-                            ckpt_dir / "last_valid.pth",
-                            codec,
-                            optimizer,
-                            scheduler,
-                            epoch=epoch,
-                            epoch_step=ep_step,
-                            global_step=global_step,
-                            best_val_loss=best_val,
-                            pos_mean=pos_mean,
-                            pos_std=pos_std,
-                            train_cfg=train_cfg,
-                            completed_epoch=False,
-                            step_rng=step_rng,
-                            frame_sampler=frame_sampler,
-                        )
-                        save_checkpoint(
-                            ckpt_dir / "latest.pth",
-                            codec,
-                            optimizer,
-                            scheduler,
-                            epoch=epoch,
-                            epoch_step=ep_step,
-                            global_step=global_step,
-                            best_val_loss=best_val,
-                            pos_mean=pos_mean,
-                            pos_std=pos_std,
-                            train_cfg=train_cfg,
-                            completed_epoch=False,
-                            step_rng=step_rng,
-                            frame_sampler=frame_sampler,
-                        )
-
-            scheduler.step()
-            ep_time = time.perf_counter() - ep_t0
-
-            if epoch == start_epoch or epoch % train_cfg.val_interval == 0 or epoch == train_cfg.n_epochs - 1:
-                val_phase = PhaseState(
-                    epoch=epoch,
-                    name=phase.name,
-                    seed_active=True,
-                    vae_frozen=True,
-                    particle_weight=phase.particle_weight if phase.seed_active else 1.0,
+                if train_loader is not None:
+                    summary["fast_loader_cache"] = train_loader.cache.stats()
+                print(
+                    f"[{resolved_attempt_id} ep {epoch}] phase={phase.name} train={mean_train:.4f} val={val_loss:.4f} "
+                    f"lr={summary['lr']:.2e} dt={mean_dt:.3f}s/upd",
+                    flush=True,
                 )
-                apply_phase_freeze(codec, val_phase, train=False)
-                val_losses: list[float] = []
-                with torch.no_grad():
-                    n_val = min(train_cfg.val_iters, len(val_ds))
-                    for vi in range(n_val):
-                        vpts, vviews, _ = val_ds.get_frame(vi)
-                        _, vcomp = compute_step_loss(
-                            codec,
-                            vpts,
-                            vviews,
-                            pos_mean,
-                            pos_std,
-                            val_phase,
-                            train=False,
-                            lpips_fn=lpips_fn,
-                            lpips_label=lpips_label,
-                            sample_seed=vi,
-                            consistency_seed=10_000 + vi,
-                            render_obj_alpha=train_cfg.render_obj_alpha,
-                            render_obj_band_px=train_cfg.render_obj_band_px,
-                        )
-                        val_losses.append(float(vcomp["total"]))
-                val_loss = float(np.mean(val_losses)) if val_losses else float("inf")
+                with open(out / "metrics.jsonl", "a", encoding="utf-8") as mf:
+                    mf.write(json.dumps(summary) + "\n")
 
-            mean_train = float(np.mean(train_losses)) if train_losses else float("nan")
-            mean_dt = float(np.mean(update_times)) if update_times else float("nan")
-            med_dt = float(np.median(update_times)) if update_times else float("nan")
-            summary = {
-                "attempt_id": resolved_attempt_id,
-                "epoch": epoch,
-                "global_step": global_step,
-                "phase": phase.name,
-                "train": mean_train,
-                "val": val_loss,
-                "lr": float(optimizer.param_groups[0]["lr"]),
-                "mean_update_time_s": mean_dt,
-                "median_update_time_s": med_dt,
-                "epoch_time_s": float(ep_time),
-                "lpips_label": lpips_label,
-            }
-            print(
-                f"[{resolved_attempt_id} ep {epoch}] phase={phase.name} train={mean_train:.4f} val={val_loss:.4f} "
-                f"lr={summary['lr']:.2e} dt={mean_dt:.3f}s/upd",
-                flush=True,
-            )
-            with open(out / "metrics.jsonl", "a", encoding="utf-8") as mf:
-                mf.write(json.dumps(summary) + "\n")
-
-            best_val, _ = save_epoch_checkpoints(
-                ckpt_dir,
-                codec,
-                optimizer,
-                scheduler,
-                epoch=epoch,
-                epoch_step=train_cfg.iters - 1,
-                global_step=global_step,
-                val_loss=val_loss,
-                best_val_loss=best_val,
-                save_interval=train_cfg.save_interval,
-                pos_mean=pos_mean,
-                pos_std=pos_std,
-                train_cfg=train_cfg,
-                step_rng=step_rng,
-                frame_sampler=frame_sampler,
-            )
+                best_val, _ = save_epoch_checkpoints(
+                    ckpt_dir,
+                    codec,
+                    optimizer,
+                    scheduler,
+                    epoch=epoch,
+                    epoch_step=train_cfg.iters - 1,
+                    global_step=global_step,
+                    val_loss=val_loss,
+                    best_val_loss=best_val,
+                    save_interval=train_cfg.save_interval,
+                    pos_mean=pos_mean,
+                    pos_std=pos_std,
+                    train_cfg=train_cfg,
+                    step_rng=step_rng,
+                    frame_sampler=frame_sampler,
+                )
+        finally:
+            if val_loader is not None and val_loader is not train_loader:
+                val_loader.close()
+            if train_loader is not None:
+                train_loader.close()
 
     return ckpt_dir / "last_valid.pth"
 
@@ -1750,6 +2342,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--device", default="cuda")
     p.add_argument("--seed", type=int, default=1701)
     p.add_argument(
+        "--fast-loader",
+        action="store_true",
+        help=(
+            "Opt-in bit-identical fast data loader: decodes only drawn views (0 in Phase A), "
+            "caches compact points and compressed PNG payloads under --cache-mb, and prefetches "
+            "next updates on a background thread. Off by default."
+        ),
+    )
+    p.add_argument(
+        "--cache-mb",
+        type=float,
+        default=DEFAULT_CACHE_MB,
+        help="Bounded LRU cache budget in MiB when --fast-loader is enabled (0 disables caching).",
+    )
+    p.add_argument(
+        "--prefetch-steps",
+        type=int,
+        default=DEFAULT_PREFETCH_STEPS,
+        help="Background step prefetch depth when --fast-loader is enabled (0 disables background prefetch).",
+    )
+    p.add_argument(
+        "--decode-workers",
+        type=int,
+        default=DEFAULT_DECODE_WORKERS,
+        help="Worker threads for parallel PNG decoding when --fast-loader is enabled.",
+    )
+    p.add_argument(
         "--check-only",
         action="store_true",
         help="Run forward and backward gradient checks at epochs 0, 10, 20 WITHOUT updating any parameters.",
@@ -1788,6 +2407,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_nonfinite_steps=args.max_nonfinite_steps,
         color_aug=args.color_aug,
         seed=args.seed,
+        fast_loader=args.fast_loader,
+        cache_mb=args.cache_mb,
+        prefetch_steps=args.prefetch_steps,
+        decode_workers=args.decode_workers,
     )
 
     if args.check_only:

@@ -26,6 +26,7 @@ Covers every acceptance criterion in Section 6 Task 8 and Contract Updates 1, 3,
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 
@@ -55,15 +56,20 @@ from baseline.episode import (
     crop_intrinsics,
     invert_rigid_transform,
     transform_points_rigid,
+    validate_rigid_transform,
 )
 from baseline.export_latents import export_episode_latents
 from baseline.train_codec import (
     CURVE_COLUMNS,
     DEFAULT_RENDER_OBJ_ALPHA,
     DEFAULT_RENDER_OBJ_BAND_PX,
+    ByteBudgetLRU,
+    FastEpisodeLoader,
     FramePassSampler,
     ObjectEpisodeDataset,
     TrainConfig,
+    _select_views,
+    _to_primitive,
     allocate_attempt_id,
     append_curve_row,
     apply_phase_freeze,
@@ -71,15 +77,18 @@ from baseline.train_codec import (
     compute_norm_params_from_paths,
     compute_step_loss,
     find_local_vgg16_weights,
+    iter_epoch_prepared_steps,
     load_frame_subset_tsv,
     load_local_vgg_lpips,
     load_training_checkpoint,
     make_optimizer_and_scheduler,
     phase_schedule,
     pool_valid_depth,
+    prepare_point_inputs,
     run_frozen_gradient_check,
     save_checkpoint,
     save_epoch_checkpoints,
+    train_loop,
     write_frames_tsv,
 )
 from deform360.model import BOUNDS as DEFORM360_BOUNDS
@@ -1153,3 +1162,576 @@ def test_audit_r1_fixes_m1_union_seeds_m4_best_ckpt_m1_attempt_m2_depth_pool_m3_
     # Union must strictly exceed observed-only whenever predicted-only cells exist.
     if comp_union["n_seeds_predicted"] > 0:
         assert comp_union["n_seeds"] > comp_union["n_seeds_observed"] or comp_union["n_seeds_union"] == comp_union["n_seeds_observed"]
+
+
+def test_fast_loader_default_off_bounded_lru_and_selected_views_only(tmp_path: Path):
+    """Verify fast_loader defaults to False, LRU enforces byte ceiling, and Phase A/B/C read only needed views."""
+    assert TrainConfig().fast_loader is False
+
+    # Bounded LRU cache: strict byte ceiling, eviction order, and zero-budget no-op.
+    lru0 = ByteBudgetLRU(0)
+    assert lru0.put("a", 1, 10) is False
+    assert lru0.get("a") is None
+    assert lru0.current_bytes == 0
+
+    lru = ByteBudgetLRU(100)
+    assert lru.put("too_big", b"x" * 101, 101) is False
+    assert lru.current_bytes == 0
+    assert lru.put("a", 1, 40) is True
+    assert lru.put("b", 2, 40) is True
+    assert lru.get("a") == 1  # refreshes "a", making "b" oldest
+    assert lru.put("c", 3, 40) is True  # must evict "b"
+    assert lru.get("b") is None
+    assert lru.get("a") == 1 and lru.get("c") == 3
+    st = lru.stats()
+    assert st["current_bytes"] == 80 and st["peak_bytes"] <= 100 and st["evictions"] == 1
+
+    # Spy on EpisodeReader.read_raw_render_view: 0 calls in Phase A, exactly 4 in Phase B on 8-cam episode.
+    ep = _write_synthetic_episode(
+        tmp_path / "fast_8cam.h5",
+        first_frame=10,
+        split_frame=16,
+        end_frame=16,
+        num_cameras=8,
+        include_ignore_mask=True,
+        include_oob_points=True,
+    )
+    with ObjectEpisodeDataset([ep]) as ds:
+        reader = ds.readers[0]
+        raw_calls: list[tuple[int, int]] = []
+        orig_read_raw = reader.read_raw_render_view
+
+        def spy_read_raw(slot: int, cam_index: int):
+            raw_calls.append((int(slot), int(cam_index)))
+            return orig_read_raw(slot, cam_index)
+
+        reader.read_raw_render_view = spy_read_raw  # type: ignore[method-assign]
+        with FastEpisodeLoader(ds, cache_mb=0.0, decode_workers=4) as loader:
+            # Phase A (need_views=False): 0 raw view reads, still reports all 8 available views.
+            views_a, total_a, idx_a, adapted_a = loader.get_selected_render_views(
+                0, need_views=False, render_views_per_step=4, view_draw_seed=123
+            )
+            assert views_a == [] and total_a == 8 and idx_a == [] and adapted_a is False
+            assert len(raw_calls) == 0
+
+            # Phase B (need_views=True, 4 of 8): exactly 4 raw view reads matching chosen indices.
+            views_b, total_b, idx_b, adapted_b = loader.get_selected_render_views(
+                0, need_views=True, render_views_per_step=4, view_draw_seed=123
+            )
+            assert len(views_b) == 4 and total_b == 8 and adapted_b is True
+            assert [v.cam_index for v in views_b] == idx_b
+            assert [c for _, c in raw_calls] == idx_b
+
+
+def test_fast_loader_200_update_batches_bit_identical(tmp_path: Path):
+    """Prove bit-identical batches across 200 updates (Phase A/B/C, color_aug, empty frame, ignore mask, prefetch)."""
+    ep = _write_synthetic_episode(
+        tmp_path / "batch_200.h5",
+        first_frame=20,
+        split_frame=28,
+        end_frame=28,
+        num_cameras=8,
+        include_ignore_mask=True,
+        include_oob_points=True,
+        include_empty_frame=True,
+        use_depth_png=True,
+    )
+    with ObjectEpisodeDataset([ep]) as ds:
+        pm, ps = ds.compute_norm_params(seed=0)
+        epochs_plan = [(0, 30), (1, 30), (10, 35), (11, 35), (20, 35), (21, 35)]
+        assert sum(n for _, n in epochs_plan) == 200
+
+        slow_sampler = FramePassSampler(len(ds), seed=1701)
+        slow_rng = np.random.default_rng(1701)
+        fast_sampler = FramePassSampler(len(ds), seed=1701)
+        fast_rng = np.random.default_rng(1701)
+
+        checked = 0
+        # Small 0.05 MiB cache exercises both hits and LRU evictions while prefetching 2 steps ahead.
+        with FastEpisodeLoader(ds, cache_mb=0.05, decode_workers=4) as loader:
+            for ep_num, n_iters in epochs_plan:
+                ph = phase_schedule(ep_num)
+                fast_iter = iter_epoch_prepared_steps(
+                    loader,
+                    ep_start_step=0,
+                    iters=n_iters,
+                    frame_sampler=fast_sampler,
+                    step_rng=fast_rng,
+                    phase=ph,
+                    pos_mean=pm,
+                    pos_std=ps,
+                    max_points=50_000,
+                    color_aug=True,
+                    render_views_per_step=4,
+                    prefetch_steps=2,
+                )
+                try:
+                    for ep_step in range(n_iters):
+                        s_ds_idx, s_pass_idx, s_pass_pos = slow_sampler.next()
+                        s_sample_seed = int(slow_rng.integers(0, 2**31 - 1))
+                        s_cons_seed = int(slow_rng.integers(0, 2**31 - 1))
+                        s_noise_seed = int(slow_rng.integers(0, 2**31 - 1))
+                        s_view_seed = int(slow_rng.integers(0, 2**31 - 1))
+                        s_seed_choice = int(slow_rng.integers(0, 2**31 - 1))
+                        s_pts, s_views, s_reader = ds.get_frame(s_ds_idx)
+                        s_ct = ColorTransform.from_seed(int(slow_rng.integers(0, 2**31 - 1)))
+                        s_prep = prepare_point_inputs(
+                            s_pts,
+                            pm,
+                            ps,
+                            max_points=50_000,
+                            sample_seed=s_sample_seed,
+                            consistency_seed=s_cons_seed,
+                            color_transform=s_ct,
+                        )
+                        if ph.seed_active:
+                            s_sel_views, s_sel_idx, s_adapted = _select_views(
+                                s_views, render_views_per_step=4, view_draw_seed=s_view_seed
+                            )
+                        else:
+                            s_sel_views, s_sel_idx, s_adapted = [], [], False
+                        s_rng_snap = _to_primitive(slow_rng.bit_generator.state)
+                        s_sampler_snap = slow_sampler.state_dict()
+
+                        f = next(fast_iter)
+                        assert f.spec.epoch_step == ep_step
+                        assert f.spec.ds_idx == s_ds_idx
+                        assert f.spec.pass_index == s_pass_idx
+                        assert f.spec.pass_pos == s_pass_pos
+                        assert f.spec.sample_seed == s_sample_seed
+                        assert f.spec.consistency_seed == s_cons_seed
+                        assert f.spec.noise_seed == s_noise_seed
+                        assert f.spec.view_draw_seed == s_view_seed
+                        assert f.spec.seed_choice_seed == s_seed_choice
+                        assert f.spec.color_transform == s_ct
+                        assert f.spec.post_step_rng_state == s_rng_snap
+                        assert f.spec.post_step_sampler_state == s_sampler_snap
+                        assert f.recording_id == s_reader.header.recording_id
+                        assert f.frame_points.frame_index == s_pts.frame_index
+                        assert f.frame_points.n_total == s_pts.n_total
+                        assert f.frame_points.n_in_bounds == s_pts.n_in_bounds
+                        assert f.frame_points.n_out_of_bounds == s_pts.n_out_of_bounds
+                        assert f.prepared_points.empty_support == s_prep.empty_support
+                        if not s_prep.empty_support:
+                            assert np.array_equal(f.prepared_points.pts1, s_prep.pts1)
+                            assert np.array_equal(f.prepared_points.xyz1_norm, s_prep.xyz1_norm)
+                            assert np.array_equal(f.prepared_points.rgb1_signed, s_prep.rgb1_signed)
+                            assert np.array_equal(f.prepared_points.xyz2_norm, s_prep.xyz2_norm)
+                            assert np.array_equal(f.prepared_points.rgb2_signed, s_prep.rgb2_signed)
+                        assert f.total_available_views == len(s_views)
+                        assert f.sampled_view_indices == s_sel_idx
+                        assert f.view_sampling_adaptation == s_adapted
+                        assert len(f.selected_views) == len(s_sel_views)
+                        for fv, sv in zip(f.selected_views, s_sel_views):
+                            assert fv.cam_index == sv.cam_index
+                            assert fv.name == sv.name
+                            assert np.array_equal(fv.K_crop, sv.K_crop)
+                            assert np.array_equal(fv.viewmat_model, sv.viewmat_model)
+                            assert np.array_equal(fv.rgb01, sv.rgb01)
+                            assert np.array_equal(fv.depth_m, sv.depth_m)
+                            assert np.array_equal(fv.object_mask, sv.object_mask)
+                            assert np.array_equal(fv.valid_mask, sv.valid_mask)
+                        checked += 1
+                finally:
+                    fast_iter.close()
+            st = loader.cache.stats()
+            assert st["peak_bytes"] <= st["max_bytes"]
+            assert st["hits"] > 0
+        assert checked == 200
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for 20-update GPU loss equivalence check")
+def test_fast_loader_20_update_losses_and_mid_epoch_resume_gpu(tmp_path: Path):
+    """Compare 20 updates across Phases A/B/C (identical-weights + full training & mid-epoch resume, slow vs fast)."""
+    if find_local_vgg16_weights() is None:
+        pytest.skip("TORCH_HOME with vgg16-397923af.pth not set in test environment")
+
+    ep = _write_synthetic_episode(
+        tmp_path / "loss_20upd.h5",
+        first_frame=10,
+        split_frame=16,
+        end_frame=16,
+        num_cameras=6,
+        include_ignore_mask=True,
+        include_oob_points=True,
+        use_depth_png=True,
+    )
+    codec_cfg = CodecConfig(decoder_levels=2)
+    lpips_fn, lpips_info = load_local_vgg_lpips(DEVICE)
+    lpips_label = str(lpips_info["label"])
+
+    # Part A: Identical weights across 20 updates (6 Phase A, 7 Phase B, 7 Phase C), measuring
+    # intrinsic CUDA/spconv kernel jitter (same_vs_same) alongside slow_vs_fast.
+    torch.manual_seed(1701)
+    codec_eval = build_object_codec(codec_cfg, device=DEVICE)
+    state0 = {k: v.detach().clone() for k, v in codec_eval.state_dict().items()}
+    max_same_diff = 0.0
+    max_sf_diff = 0.0
+    with ObjectEpisodeDataset([ep]) as ds:
+        pm, ps = ds.compute_norm_params(seed=0)
+        s_samp = FramePassSampler(len(ds), seed=1701)
+        s_rng = np.random.default_rng(1701)
+        f_samp = FramePassSampler(len(ds), seed=1701)
+        f_rng = np.random.default_rng(1701)
+        with FastEpisodeLoader(ds, cache_mb=64.0, decode_workers=4) as loader:
+            for ep_num, n_it in [(0, 6), (10, 7), (20, 7)]:
+                ph = phase_schedule(ep_num)
+                it = iter_epoch_prepared_steps(
+                    loader,
+                    ep_start_step=0,
+                    iters=n_it,
+                    frame_sampler=f_samp,
+                    step_rng=f_rng,
+                    phase=ph,
+                    pos_mean=pm,
+                    pos_std=ps,
+                    max_points=50_000,
+                    color_aug=False,
+                    render_views_per_step=4,
+                    prefetch_steps=2,
+                )
+                try:
+                    for _ in range(n_it):
+                        ds_idx, _, _ = s_samp.next()
+                        ss = int(s_rng.integers(0, 2**31 - 1))
+                        cs = int(s_rng.integers(0, 2**31 - 1))
+                        ns = int(s_rng.integers(0, 2**31 - 1))
+                        vs = int(s_rng.integers(0, 2**31 - 1))
+                        sc = int(s_rng.integers(0, 2**31 - 1))
+                        pts, views, _ = ds.get_frame(ds_idx)
+
+                        codec_eval.load_state_dict(state0)
+                        apply_phase_freeze(codec_eval, ph, train=True)
+                        with torch.no_grad():
+                            _, cs1 = compute_step_loss(
+                                codec_eval, pts, views, pm, ps, ph, train=True,
+                                lpips_fn=lpips_fn, lpips_label=lpips_label,
+                                sample_seed=ss, consistency_seed=cs, noise_seed=ns,
+                                view_draw_seed=vs, seed_choice_seed=sc, render_views_per_step=4,
+                            )
+                        codec_eval.load_state_dict(state0)
+                        apply_phase_freeze(codec_eval, ph, train=True)
+                        with torch.no_grad():
+                            _, cs2 = compute_step_loss(
+                                codec_eval, pts, views, pm, ps, ph, train=True,
+                                lpips_fn=lpips_fn, lpips_label=lpips_label,
+                                sample_seed=ss, consistency_seed=cs, noise_seed=ns,
+                                view_draw_seed=vs, seed_choice_seed=sc, render_views_per_step=4,
+                            )
+                        f = next(it)
+                        codec_eval.load_state_dict(state0)
+                        apply_phase_freeze(codec_eval, ph, train=True)
+                        with torch.no_grad():
+                            _, cf = compute_step_loss(
+                                codec_eval, f.frame_points, f.selected_views, pm, ps, ph, train=True,
+                                lpips_fn=lpips_fn, lpips_label=lpips_label,
+                                sample_seed=f.spec.sample_seed, consistency_seed=f.spec.consistency_seed,
+                                noise_seed=f.spec.noise_seed, view_draw_seed=f.spec.view_draw_seed,
+                                seed_choice_seed=f.spec.seed_choice_seed, render_views_per_step=4,
+                                prepared_points=f.prepared_points,
+                                preselected_views=(
+                                    f.selected_views, f.total_available_views,
+                                    f.sampled_view_indices, f.view_sampling_adaptation,
+                                ),
+                            )
+                        for k in ("phase", "total_available_views", "sampled_view_indices", "sample_seed", "view_draw_seed", "noise_std", "used_gt_seeds"):
+                            assert cs1[k] == cf[k]
+                        max_same_diff = max(max_same_diff, abs(float(cs1["total"]) - float(cs2["total"])))
+                        max_sf_diff = max(max_sf_diff, abs(float(cs1["total"]) - float(cf["total"])))
+                finally:
+                    it.close()
+    assert max_sf_diff <= max(1e-2, 5.0 * max_same_diff + 1e-4)
+
+    # Part B: Full 20-update training loop (8 Phase A, 8 Phase B, 4 Phase C; mid-epoch save at step 10).
+    common = dict(
+        n_epochs=5,
+        iters=4,
+        val_iters=2,
+        val_interval=10,
+        save_interval=10,
+        checkpoint_every_updates=10,
+        phase_a=2,
+        phase_b=2,
+        render_views_per_step=4,
+        seed=1701,
+    )
+
+    slow1_recs: list[dict] = []
+    slow2_recs: list[dict] = []
+    fast_recs: list[dict] = []
+    train_loop(
+        [ep],
+        [ep],
+        tmp_path / "run_slow1",
+        codec_cfg=codec_cfg,
+        train_cfg=TrainConfig(**common, fast_loader=False),
+        device=DEVICE,
+        on_update_hook=lambda r: slow1_recs.append(r),
+    )
+    train_loop(
+        [ep],
+        [ep],
+        tmp_path / "run_slow2",
+        codec_cfg=codec_cfg,
+        train_cfg=TrainConfig(**common, fast_loader=False),
+        device=DEVICE,
+        on_update_hook=lambda r: slow2_recs.append(r),
+    )
+    train_loop(
+        [ep],
+        [ep],
+        tmp_path / "run_fast",
+        codec_cfg=codec_cfg,
+        train_cfg=TrainConfig(**common, fast_loader=True, cache_mb=64.0, prefetch_steps=2, decode_workers=4),
+        device=DEVICE,
+        on_update_hook=lambda r: fast_recs.append(r),
+    )
+
+    # Mid-epoch preemption right after step 10 checkpoint, then resume with fast_loader=True.
+    class _StopAt11(Exception):
+        pass
+
+    def _stop_hook(rec: dict) -> None:
+        if rec["global_step"] == 11:
+            raise _StopAt11()
+
+    resume_dir = tmp_path / "run_fast_resume"
+    with pytest.raises(_StopAt11):
+        train_loop(
+            [ep],
+            [ep],
+            resume_dir,
+            codec_cfg=codec_cfg,
+            train_cfg=TrainConfig(**common, fast_loader=True, cache_mb=64.0, prefetch_steps=2, decode_workers=4),
+            device=DEVICE,
+            on_update_hook=_stop_hook,
+        )
+    resumed_recs: list[dict] = []
+    train_loop(
+        [ep],
+        [ep],
+        resume_dir,
+        codec_cfg=codec_cfg,
+        train_cfg=TrainConfig(**common, fast_loader=True, cache_mb=64.0, prefetch_steps=2, decode_workers=4),
+        device=DEVICE,
+        resume_path="auto",
+        on_update_hook=lambda r: resumed_recs.append(r),
+    )
+
+    assert len(slow1_recs) == 20 and len(slow2_recs) == 20 and len(fast_recs) == 20 and len(resumed_recs) == 10
+    exact_keys = (
+        "global_step",
+        "epoch",
+        "epoch_step",
+        "phase",
+        "ds_idx",
+        "recording_id",
+        "frame_index",
+        "pass_index",
+        "pass_pos",
+        "sample_seed",
+        "consistency_seed",
+        "view_draw_seed",
+        "seed_choice_seed",
+        "noise_std",
+        "used_gt_seeds",
+        "total_available_views",
+        "sampled_view_indices",
+        "n_render_views",
+        "n_depth_views",
+    )
+    max_baseline_jitter = max(abs(float(a["total"]) - float(b["total"])) for a, b in zip(slow1_recs, slow2_recs))
+    max_fast_diff = 0.0
+    for s_rec, f_rec in zip(slow1_recs, fast_recs):
+        for k in exact_keys:
+            assert s_rec[k] == f_rec[k], f"step {s_rec['global_step']} mismatch on {k}"
+        max_fast_diff = max(max_fast_diff, abs(float(s_rec["total"]) - float(f_rec["total"])))
+    max_resume_diff = 0.0
+    for s_rec, r_rec in zip(slow1_recs[10:], resumed_recs):
+        for k in exact_keys:
+            assert s_rec[k] == r_rec[k], f"resumed step {s_rec['global_step']} mismatch on {k}"
+        max_resume_diff = max(max_resume_diff, abs(float(s_rec["total"]) - float(r_rec["total"])))
+    bound = max(0.35, 3.0 * max_baseline_jitter + 0.05)
+    assert max_fast_diff <= bound, f"max_fast_diff={max_fast_diff} exceeded bound={bound} (baseline jitter={max_baseline_jitter})"
+    assert max_resume_diff <= bound, f"max_resume_diff={max_resume_diff} exceeded bound={bound} (baseline jitter={max_baseline_jitter})"
+
+    ck_s = torch.load(tmp_path / "run_slow1" / "checkpoints" / "latest.pth", map_location="cpu", weights_only=True)
+    ck_f = torch.load(tmp_path / "run_fast" / "checkpoints" / "latest.pth", map_location="cpu", weights_only=True)
+    ck_r = torch.load(resume_dir / "checkpoints" / "latest.pth", map_location="cpu", weights_only=True)
+    assert ck_s["rng_state"]["numpy_step_rng"] == ck_f["rng_state"]["numpy_step_rng"] == ck_r["rng_state"]["numpy_step_rng"]
+    assert ck_s["rng_state"]["frame_sampler"] == ck_f["rng_state"]["frame_sampler"] == ck_r["rng_state"]["frame_sampler"]
+
+
+def test_fast_loader_parallel_thread_safety_and_sub_recording_bounds(tmp_path: Path):
+    """Stress-test parallel-path operations (>=500 calls) and sub-recording/sub-frame/shared cache bounds."""
+    rng = np.random.default_rng(7)
+    A = rng.normal(size=(3, 3))
+    Q, _ = np.linalg.qr(A)
+    if np.linalg.det(Q) < 0:
+        Q[:, 0] *= -1
+    T_dense = np.eye(4, dtype=np.float64)
+    T_dense[:3, :3] = Q
+    T_dense[:3, 3] = np.array([0.1, -0.2, 0.3], dtype=np.float64)
+    pts = rng.uniform(-1.0, 1.0, size=(20_000, 3)).astype(np.float32)
+
+    ref_t = transform_points_rigid(pts, T_dense)
+    ref_v = validate_rigid_transform(T_dense)
+    n_calls = 500
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        assert all(ex.map(lambda _: np.array_equal(transform_points_rigid(pts, T_dense), ref_t), range(n_calls)))
+        assert all(ex.map(lambda _: np.array_equal(validate_rigid_transform(T_dense), ref_v), range(n_calls)))
+
+    ep1 = _write_synthetic_episode(
+        tmp_path / "par_1.h5", first_frame=10, split_frame=16, end_frame=16, num_cameras=6,
+        include_ignore_mask=True, include_oob_points=True, use_depth_png=True,
+    )
+    ep2 = _write_synthetic_episode(
+        tmp_path / "par_2.h5", first_frame=20, split_frame=26, end_frame=26, num_cameras=6,
+        include_ignore_mask=True, include_oob_points=True, use_depth_png=True,
+    )
+    with EpisodeReader(ep1) as r1, EpisodeReader(ep2) as r2:
+        readers = [r1, r2]
+        ref_pts = {(ri, s): readers[ri].read_frame_points(s, include_aux=False, compact_in_bounds=True) for ri in range(2) for s in range(3)}
+        ref_raw = {(ri, s, c): readers[ri].read_raw_render_view(s, c) for ri in range(2) for s in range(3) for c in (0, 3)}
+        ref_dec = {k: readers[k[0]].decode_raw_render_view(v) for k, v in ref_raw.items()}
+        pm = np.array([0.2, -0.1, 0.05], dtype=np.float32)
+        ps = np.array([0.15, 0.14, 0.09], dtype=np.float32)
+        ct = ColorTransform.from_seed(321)
+        ref_prep = prepare_point_inputs(ref_pts[(0, 0)], pm, ps, max_points=50000, sample_seed=11, consistency_seed=22, color_transform=ct)
+
+        def _stress_h5_and_decode(i: int) -> bool:
+            ri = i % 2
+            s = (i // 2) % 3
+            c = 0 if (i % 4 < 2) else 3
+            fp = readers[ri].read_frame_points(s, include_aux=False, compact_in_bounds=True)
+            raw = readers[ri].read_raw_render_view(s, c)
+            dec = readers[ri].decode_raw_render_view(raw)
+            rp = ref_pts[(ri, s)]
+            rd = ref_dec[(ri, s, c)]
+            prep = prepare_point_inputs(ref_pts[(0, 0)], pm, ps, max_points=50000, sample_seed=11, consistency_seed=22, color_transform=ct)
+            return (
+                np.array_equal(fp.xyz_model, rp.xyz_model)
+                and np.array_equal(dec.rgb01, rd.rgb01)
+                and np.array_equal(dec.depth_m, rd.depth_m)
+                and np.array_equal(dec.valid_mask, rd.valid_mask)
+                and np.array_equal(prep.xyz1_norm, ref_prep.xyz1_norm)
+                and np.array_equal(prep.rgb1_signed, ref_prep.rgb1_signed)
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            assert all(ex.map(_stress_h5_and_decode, range(n_calls)))
+
+        # Measure single-frame point bytes to construct sub-frame & sub-recording bounds.
+        single_pts_b = ref_pts[(0, 0)].compact_nbytes
+        assert single_pts_b > 0
+
+    # Sub-frame budget (smaller than one frame's points) skips oversized points while remaining bit-identical;
+    # shared ByteBudgetLRU enforces one strict byte ceiling across separate train and val loaders.
+    with ObjectEpisodeDataset([ep1]) as ds_train, ObjectEpisodeDataset([ep2]) as ds_val:
+        sub_frame_mb = (single_pts_b * 0.5) / (1024.0 * 1024.0)
+        with FastEpisodeLoader(ds_train, cache_mb=sub_frame_mb, decode_workers=2) as sub_loader:
+            fp_got, _ = sub_loader.get_frame_points(0)
+            views_got, _, _, _ = sub_loader.get_selected_render_views(0, need_views=True, render_views_per_step=2, view_draw_seed=7)
+            st_sub = sub_loader.cache.stats()
+            assert st_sub["peak_bytes"] <= st_sub["max_bytes"]
+            assert fp_got.n_in_bounds > 0 and len(views_got) == 2
+
+        shared_mb = (single_pts_b * 2.5) / (1024.0 * 1024.0)
+        with FastEpisodeLoader(ds_train, cache_mb=shared_mb, decode_workers=2, cache_namespace="train") as tl:
+            with FastEpisodeLoader(ds_val, cache_mb=shared_mb, decode_workers=2, cache=tl.cache, cache_namespace="val") as vl:
+                for s in range(4):
+                    tl.get_frame_points(s)
+                    vl.get_frame_points(s)
+                st_shared = tl.cache.stats()
+                assert st_shared["peak_bytes"] <= st_shared["max_bytes"]
+                assert st_shared["evictions"] > 0
+
+
+def test_fast_loader_interrupted_prefetch_resumes_identical_draws_with_off_and_on(tmp_path: Path):
+    """Verify interrupting a prefetched epoch mid-way restores exact next draws for both OFF and ON resume."""
+    ep = _write_synthetic_episode(
+        tmp_path / "interrupt_draws.h5", first_frame=10, split_frame=18, end_frame=18, num_cameras=6,
+        include_ignore_mask=True, include_oob_points=True, use_depth_png=True,
+    )
+    with ObjectEpisodeDataset([ep]) as ds:
+        pm, ps = ds.compute_norm_params(seed=0)
+        ph = phase_schedule(20)
+        total_iters = 12
+        kill_after_step = 5  # 0-based index -> steps 0..5 completed; steps 6..11 remain
+
+        # 1. Uninterrupted OFF reference draws for all 12 steps
+        ref_samp = FramePassSampler(len(ds), seed=1701)
+        ref_rng = np.random.default_rng(1701)
+        ref_draws = []
+        for ep_step in range(total_iters):
+            ds_idx, pass_idx, pass_pos = ref_samp.next()
+            seeds = tuple(int(ref_rng.integers(0, 2**31 - 1)) for _ in range(5))
+            ct = ColorTransform.from_seed(int(ref_rng.integers(0, 2**31 - 1)))
+            ref_draws.append((ep_step, ds_idx, pass_idx, pass_pos, seeds, ct))
+        ref_final_rng = _to_primitive(ref_rng.bit_generator.state)
+        ref_final_samp = ref_samp.state_dict()
+
+        # 2. Fast loader with prefetch_steps=2 interrupted immediately after step 5
+        #    (in-memory rng/sampler have already advanced to step 7 or 8 due to prefetch!).
+        fast_samp = FramePassSampler(len(ds), seed=1701)
+        fast_rng = np.random.default_rng(1701)
+        saved_rng_state = None
+        saved_samp_state = None
+        with FastEpisodeLoader(ds, cache_mb=16.0, decode_workers=2) as loader:
+            it = iter_epoch_prepared_steps(
+                loader, ep_start_step=0, iters=total_iters, frame_sampler=fast_samp, step_rng=fast_rng,
+                phase=ph, pos_mean=pm, pos_std=ps, max_points=50_000, color_aug=True,
+                render_views_per_step=4, prefetch_steps=2,
+            )
+            try:
+                for ep_step in range(total_iters):
+                    prep = next(it)
+                    if ep_step == kill_after_step:
+                        saved_rng_state = prep.spec.post_step_rng_state
+                        saved_samp_state = prep.spec.post_step_sampler_state
+                        # Confirm prefetch truly ran ahead of the saved step in memory
+                        assert fast_samp.state_dict() != saved_samp_state
+                        break
+            finally:
+                it.close()
+
+        assert saved_rng_state is not None and saved_samp_state is not None
+
+        # 3a. Resume with OFF from saved post-step snapshot -> steps 6..11 must match ref_draws[6:]
+        res_off_samp = FramePassSampler(len(ds), seed=1701)
+        res_off_samp.load_state_dict(saved_samp_state)
+        res_off_rng = np.random.default_rng(0)
+        res_off_rng.bit_generator.state = saved_rng_state
+        res_off_draws = []
+        for ep_step in range(kill_after_step + 1, total_iters):
+            ds_idx, pass_idx, pass_pos = res_off_samp.next()
+            seeds = tuple(int(res_off_rng.integers(0, 2**31 - 1)) for _ in range(5))
+            ct = ColorTransform.from_seed(int(res_off_rng.integers(0, 2**31 - 1)))
+            res_off_draws.append((ep_step, ds_idx, pass_idx, pass_pos, seeds, ct))
+        assert res_off_draws == ref_draws[kill_after_step + 1 :]
+        assert _to_primitive(res_off_rng.bit_generator.state) == ref_final_rng
+        assert res_off_samp.state_dict() == ref_final_samp
+
+        # 3b. Resume with ON (prefetch_steps=2) from saved snapshot -> steps 6..11 must match ref_draws[6:]
+        res_on_samp = FramePassSampler(len(ds), seed=1701)
+        res_on_samp.load_state_dict(saved_samp_state)
+        res_on_rng = np.random.default_rng(0)
+        res_on_rng.bit_generator.state = saved_rng_state
+        res_on_draws = []
+        with FastEpisodeLoader(ds, cache_mb=16.0, decode_workers=2) as loader2:
+            it2 = iter_epoch_prepared_steps(
+                loader2, ep_start_step=kill_after_step + 1, iters=total_iters,
+                frame_sampler=res_on_samp, step_rng=res_on_rng,
+                phase=ph, pos_mean=pm, pos_std=ps, max_points=50_000, color_aug=True,
+                render_views_per_step=4, prefetch_steps=2,
+            )
+            try:
+                for prep in it2:
+                    sp = prep.spec
+                    seeds = (sp.sample_seed, sp.consistency_seed, sp.noise_seed, sp.view_draw_seed, sp.seed_choice_seed)
+                    res_on_draws.append((sp.epoch_step, sp.ds_idx, sp.pass_index, sp.pass_pos, seeds, sp.color_transform))
+            finally:
+                it2.close()
+        assert res_on_draws == ref_draws[kill_after_step + 1 :]
+        assert _to_primitive(res_on_rng.bit_generator.state) == ref_final_rng
+        assert res_on_samp.state_dict() == ref_final_samp

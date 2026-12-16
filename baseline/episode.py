@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Iterable, Sequence
 
 import cv2
@@ -17,6 +18,9 @@ import h5py
 import numpy as np
 
 FORMAT_VERSION = "wsim_episode_v1"
+
+# Process-wide lock serializing h5py/libhdf5 calls across threads and across readers.
+_HDF5_IO_LOCK = threading.Lock()
 
 ALLOWED_SOURCES = frozenset({"deform360", "inlab_robot"})
 ALLOWED_ROLES = frozenset(
@@ -144,16 +148,49 @@ class FramePointCloud:
     n_out_of_bounds: int
     camera_index: np.ndarray | None = None
     uv: np.ndarray | None = None
+    already_filtered: bool = False
 
     @property
     def xyz_model_in_bounds(self) -> np.ndarray:
+        if self.already_filtered:
+            return self.xyz_model
         return self.xyz_model[self.in_bounds_mask]
 
     @property
     def rgb_u8_in_bounds(self) -> np.ndarray | None:
         if self.rgb_u8 is None:
             return None
+        if self.already_filtered:
+            return self.rgb_u8
         return self.rgb_u8[self.in_bounds_mask]
+
+    @property
+    def compact_nbytes(self) -> int:
+        total = int(self.xyz_model.nbytes)
+        if self.rgb_u8 is not None:
+            total += int(self.rgb_u8.nbytes)
+        return total
+
+
+@dataclass(frozen=True)
+class RawRenderViewPayload:
+    """Compressed raw per-view payloads read from HDF5 for thread-safe decode and compact caching."""
+
+    slot: int
+    cam_index: int
+    obj_png: np.ndarray | None
+    ignore_png: np.ndarray | None
+    rgb_png: np.ndarray | None
+    depth_png: np.ndarray | None
+    depth_m_raw: np.ndarray | None
+
+    @property
+    def nbytes(self) -> int:
+        total = 0
+        for arr in (self.obj_png, self.ignore_png, self.rgb_png, self.depth_png, self.depth_m_raw):
+            if arr is not None:
+                total += int(arr.nbytes)
+        return total
 
 
 @dataclass(frozen=True)
@@ -203,14 +240,39 @@ def _decode_str_array(arr) -> tuple[str, ...]:
 
 
 def validate_rigid_transform(T: np.ndarray, *, atol: float = 1e-4) -> np.ndarray:
-    """Validate and return a proper 4x4 rigid transformation matrix (float64)."""
+    """Validate and return a proper 4x4 rigid transformation matrix (float64).
+
+    Uses explicit 3x3 float64 arithmetic (no BLAS/LAPACK calls) so worker threads
+    never invoke OpenBLAS from parallel data-loading paths.
+    """
     mat = np.asarray(T, dtype=np.float64)
     if mat.shape != (4, 4) or not np.isfinite(mat).all():
         raise EpisodeAccessError(f"Expected finite 4x4 transform, got shape {mat.shape}.")
     R = mat[:3, :3]
-    ortho_err = np.max(np.abs(R.T @ R - np.eye(3)))
-    det = float(np.linalg.det(R))
-    bottom_err = np.max(np.abs(mat[3, :] - np.array([0.0, 0.0, 0.0, 1.0])))
+    r00, r01, r02 = float(R[0, 0]), float(R[0, 1]), float(R[0, 2])
+    r10, r11, r12 = float(R[1, 0]), float(R[1, 1]), float(R[1, 2])
+    r20, r21, r22 = float(R[2, 0]), float(R[2, 1]), float(R[2, 2])
+    cols = ((r00, r10, r20), (r01, r11, r21), (r02, r12, r22))
+    ortho_err = 0.0
+    for i in range(3):
+        ci = cols[i]
+        for j in range(3):
+            cj = cols[j]
+            dot_ij = ci[0] * cj[0] + ci[1] * cj[1] + ci[2] * cj[2]
+            err = abs(dot_ij - (1.0 if i == j else 0.0))
+            if err > ortho_err:
+                ortho_err = err
+    det = (
+        r00 * (r11 * r22 - r12 * r21)
+        - r01 * (r10 * r22 - r12 * r20)
+        + r02 * (r10 * r21 - r11 * r20)
+    )
+    bottom_err = max(
+        abs(float(mat[3, 0])),
+        abs(float(mat[3, 1])),
+        abs(float(mat[3, 2])),
+        abs(float(mat[3, 3]) - 1.0),
+    )
     if ortho_err > atol or abs(det - 1.0) > atol or bottom_err > atol:
         raise EpisodeAccessError(
             f"Transform is not a proper rigid matrix (ortho_err={ortho_err:.2e}, det={det:.6f}, bottom_err={bottom_err:.2e})."
@@ -230,14 +292,24 @@ def invert_rigid_transform(T: np.ndarray) -> np.ndarray:
 
 
 def transform_points_rigid(points: np.ndarray, T: np.ndarray) -> np.ndarray:
-    """Apply a 4x4 rigid matrix ``dst_T_src`` to ``(N, 3)`` points once."""
+    """Apply a 4x4 rigid matrix ``dst_T_src`` to ``(N, 3)`` points once.
+
+    Computes the 3-column product directly in float64 without calling BLAS DGEMM so
+    concurrent worker threads never race on non-reentrant OpenBLAS thread buffers.
+    """
     pts = np.asarray(points, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[1] != 3:
         raise ValueError(f"Expected points of shape (N, 3), got {pts.shape}.")
     if pts.shape[0] == 0:
         return np.zeros((0, 3), dtype=np.float32)
     mat = validate_rigid_transform(T)
-    out = pts @ mat[:3, :3].T + mat[:3, 3]
+    R = mat[:3, :3]
+    t = mat[:3, 3]
+    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+    out = np.empty_like(pts)
+    out[:, 0] = x * R[0, 0] + y * R[0, 1] + z * R[0, 2] + t[0]
+    out[:, 1] = x * R[1, 0] + y * R[1, 1] + z * R[1, 2] + t[1]
+    out[:, 2] = x * R[2, 0] + y * R[2, 1] + z * R[2, 2] + t[2]
     return out.astype(np.float32)
 
 
@@ -464,7 +536,9 @@ class EpisodeReader:
         context: str = "EpisodeReader",
     ) -> None:
         self.path = Path(path)
-        self._file = h5py.File(self.path, "r")
+        self._io_lock = _HDF5_IO_LOCK
+        with self._io_lock:
+            self._file = h5py.File(self.path, "r")
         try:
             self.header = _parse_header(self._file, str(self.path))
             enforce_role_gate(
@@ -537,14 +611,34 @@ class EpisodeReader:
             self.crop_xyxy = (
                 np.asarray(self._file["images/crop_xyxy"][:], dtype=np.int32) if self.has_images else None
             )
+            self._has_rgb_points = self.header.color_available and ("points/rgb" in self._file)
+            self._has_camera_points = "points/camera" in self._file
+            self._has_uv_points = "points/uv" in self._file
+            self._has_avail = "exposures/available" in self._file
+            if self._has_avail:
+                self._avail_mask = np.asarray(self._file["exposures/available"][:], dtype=np.uint8) > 0
+            else:
+                self._avail_mask = np.ones((len(self.frame_indices), self.n_cameras), dtype=bool)
+            self._has_rgb_images = self.has_images and self.header.color_available and ("images/rgb_png" in self._file)
+            self._has_depth_png = self.has_images and ("images/depth_png" in self._file)
+            self._has_depth_m = self.has_images and ("images/depth_m" in self._file)
+            self._depth_unit_m = _resolve_depth_unit_m(self._file) if self._has_depth_png else 0.001
+            self._has_obj_png = self.has_images and ("images/object_png" in self._file)
+            self._has_ignore_png = self.has_images and ("images/ignore_png" in self._file)
+            self._k_crops: list[tuple[np.ndarray, int, int]] | None = (
+                [crop_intrinsics(self.K_full[v], self.crop_xyxy[v]) for v in range(self.n_cameras)]
+                if self.has_images and self.crop_xyxy is not None
+                else None
+            )
         except Exception:
             self._file.close()
             raise
 
     def close(self) -> None:
-        if getattr(self, "_file", None) is not None:
-            self._file.close()
-            self._file = None
+        with self._io_lock:
+            if getattr(self, "_file", None) is not None:
+                self._file.close()
+                self._file = None
 
     def __enter__(self) -> "EpisodeReader":
         return self
@@ -584,33 +678,40 @@ class EpisodeReader:
         self._check_frame_bound(frame_index)
         return slot, frame_index
 
-    def read_frame_points(self, slot: int) -> FramePointCloud:
+    def read_frame_points(
+        self,
+        slot: int,
+        *,
+        include_aux: bool = True,
+        compact_in_bounds: bool = False,
+    ) -> FramePointCloud:
         """Read one frame's complete lifted cloud and map it once into simulator coordinates."""
         slot, frame_index = self._resolve_slot(slot)
         p0, p1 = int(self.point_offsets[slot]), int(self.point_offsets[slot + 1])
         if p1 < p0:
             raise EpisodeAccessError(f"{self.path}: corrupt points/offsets [{p0}, {p1}) at slot {slot}.")
-        xyz_world = np.asarray(self._file["points/xyz"][p0:p1], dtype=np.float32)
+        with self._io_lock:
+            xyz_world = np.asarray(self._file["points/xyz"][p0:p1], dtype=np.float32)
+            rgb_u8: np.ndarray | None = (
+                np.asarray(self._file["points/rgb"][p0:p1], dtype=np.uint8) if self._has_rgb_points else None
+            )
+            cam_idx = (
+                np.asarray(self._file["points/camera"][p0:p1], dtype=np.uint8)
+                if include_aux and self._has_camera_points
+                else None
+            )
+            uv = (
+                np.asarray(self._file["points/uv"][p0:p1], dtype=np.int32)
+                if include_aux and self._has_uv_points
+                else None
+            )
+
         if xyz_world.size == 0:
             xyz_world = np.zeros((0, 3), dtype=np.float32)
         xyz_model = transform_points_rigid(xyz_world, self.model_T_world)
 
-        rgb_u8: np.ndarray | None = None
-        if self.header.color_available and "points/rgb" in self._file:
-            rgb_u8 = np.asarray(self._file["points/rgb"][p0:p1], dtype=np.uint8)
-            if rgb_u8.size == 0:
-                rgb_u8 = np.zeros((0, 3), dtype=np.uint8)
-
-        cam_idx = (
-            np.asarray(self._file["points/camera"][p0:p1], dtype=np.uint8)
-            if "points/camera" in self._file
-            else None
-        )
-        uv = (
-            np.asarray(self._file["points/uv"][p0:p1], dtype=np.int32)
-            if "points/uv" in self._file
-            else None
-        )
+        if rgb_u8 is not None and rgb_u8.size == 0:
+            rgb_u8 = np.zeros((0, 3), dtype=np.uint8)
 
         lo, hi = self.workspace.min_m, self.workspace.max_m
         if len(xyz_model):
@@ -620,6 +721,27 @@ class EpisodeReader:
             in_bounds = np.zeros((0,), dtype=bool)
         n_total = int(len(xyz_model))
         n_in = int(in_bounds.sum())
+        if compact_in_bounds:
+            xyz_in = np.ascontiguousarray(xyz_model[in_bounds]) if n_in > 0 else np.zeros((0, 3), dtype=np.float32)
+            rgb_in = (
+                (np.ascontiguousarray(rgb_u8[in_bounds]) if n_in > 0 else np.zeros((0, 3), dtype=np.uint8))
+                if rgb_u8 is not None
+                else None
+            )
+            return FramePointCloud(
+                slot=slot,
+                frame_index=frame_index,
+                xyz_world=np.zeros((0, 3), dtype=np.float32),
+                xyz_model=xyz_in,
+                rgb_u8=rgb_in,
+                in_bounds_mask=np.zeros((0,), dtype=bool),
+                n_total=n_total,
+                n_in_bounds=n_in,
+                n_out_of_bounds=n_total - n_in,
+                camera_index=None,
+                uv=None,
+                already_filtered=True,
+            )
         return FramePointCloud(
             slot=slot,
             frame_index=frame_index,
@@ -632,111 +754,149 @@ class EpisodeReader:
             n_out_of_bounds=n_total - n_in,
             camera_index=cam_idx,
             uv=uv,
+            already_filtered=False,
         )
 
-    def read_frame_render_views(self, slot: int) -> list[RenderView]:
-        """Read all available calibrated cropped render views for one admitted frame."""
+    def available_camera_indices(self, slot: int) -> list[int]:
+        """Return ascending camera indices available at ``slot`` without reading image payloads."""
         slot, _ = self._resolve_slot(slot)
         if not self.has_images:
             return []
+        avail = self._avail_mask[slot]
+        return [v for v in range(self.n_cameras) if bool(avail[v])]
 
-        has_avail = "exposures/available" in self._file
-        avail = (
-            np.asarray(self._file["exposures/available"][slot], dtype=np.uint8) > 0
-            if has_avail
-            else np.ones((self.n_cameras,), dtype=bool)
+    def read_raw_render_view(self, slot: int, cam_index: int) -> RawRenderViewPayload:
+        """Read compressed raw PNG/depth payloads for one ``(slot, cam_index)`` under ``_io_lock``."""
+        slot, _ = self._resolve_slot(slot)
+        v = int(cam_index)
+        if not self.has_images:
+            raise EpisodeAccessError(f"{self.path}: episode contains no render images.")
+        if v < 0 or v >= self.n_cameras:
+            raise EpisodeAccessError(f"{self.path}: cam_index={v} out of range [0, {self.n_cameras}).")
+        if not bool(self._avail_mask[slot, v]):
+            raise EpisodeAccessError(f"{self.path}: camera {v} is not marked available at slot {slot}.")
+        with self._io_lock:
+            obj_png = np.asarray(self._file["images/object_png"][slot, v], dtype=np.uint8) if self._has_obj_png else None
+            ignore_png = (
+                np.asarray(self._file["images/ignore_png"][slot, v], dtype=np.uint8) if self._has_ignore_png else None
+            )
+            rgb_png = np.asarray(self._file["images/rgb_png"][slot, v], dtype=np.uint8) if self._has_rgb_images else None
+            depth_png = (
+                np.asarray(self._file["images/depth_png"][slot, v], dtype=np.uint8) if self._has_depth_png else None
+            )
+            depth_m_raw = (
+                np.asarray(self._file["images/depth_m"][slot, v], dtype=np.float32)
+                if (not self._has_depth_png and self._has_depth_m)
+                else None
+            )
+        return RawRenderViewPayload(
+            slot=slot,
+            cam_index=v,
+            obj_png=obj_png,
+            ignore_png=ignore_png,
+            rgb_png=rgb_png,
+            depth_png=depth_png,
+            depth_m_raw=depth_m_raw,
         )
-        has_rgb = self.header.color_available and "images/rgb_png" in self._file
-        has_depth_png = "images/depth_png" in self._file
-        has_depth_m = "images/depth_m" in self._file
-        depth_unit_m = _resolve_depth_unit_m(self._file) if has_depth_png else 0.001
-        has_obj = "images/object_png" in self._file
-        has_ignore = "images/ignore_png" in self._file
 
-        views: list[RenderView] = []
-        for v in range(self.n_cameras):
-            if not bool(avail[v]):
-                continue
-            crop = self.crop_xyxy[v]
-            x0, y0, x1, y1 = (int(c) for c in crop)
-            full_h, full_w = int(self.image_size_hw[v, 0]), int(self.image_size_hw[v, 1])
-            K_crop, wc, hc = crop_intrinsics(self.K_full[v], crop)
+    def decode_raw_render_view(self, raw: RawRenderViewPayload) -> RenderView:
+        """Decode one ``RawRenderViewPayload`` into a ``RenderView`` (pure CPU, thread-safe)."""
+        assert self.crop_xyxy is not None and self._k_crops is not None
+        v = int(raw.cam_index)
+        crop = self.crop_xyxy[v]
+        x0, y0, x1, y1 = (int(c) for c in crop)
+        full_h, full_w = int(self.image_size_hw[v, 0]), int(self.image_size_hw[v, 1])
+        K_crop, wc, hc = self._k_crops[v]
 
-            obj_mask: np.ndarray | None = None
-            if has_obj:
-                obj_mask = _decode_png_mask(self._file["images/object_png"][slot, v], (hc, wc))
+        obj_mask: np.ndarray | None = None
+        if raw.obj_png is not None:
+            obj_mask = _decode_png_mask(raw.obj_png, (hc, wc))
 
-            ignore_crop: np.ndarray | None = None
-            if has_ignore:
-                raw_ign = np.asarray(self._file["images/ignore_png"][slot, v], dtype=np.uint8)
-                if raw_ign.size > 0:
-                    ign_full = _decode_png_mask(raw_ign, (full_h, full_w))
-                    ignore_crop = np.ascontiguousarray(ign_full[y0:y1, x0:x1])
-                else:
-                    ignore_crop = np.zeros((hc, wc), dtype=bool)
-
-            # Section 4.5: object mask takes precedence over qualified exclusion mask.
-            if ignore_crop is not None:
-                excluded = ignore_crop & (~obj_mask) if obj_mask is not None else ignore_crop
-                valid_mask = ~excluded
+        ignore_crop: np.ndarray | None = None
+        if raw.ignore_png is not None:
+            if raw.ignore_png.size > 0:
+                ign_full = _decode_png_mask(raw.ignore_png, (full_h, full_w))
+                ignore_crop = np.ascontiguousarray(ign_full[y0:y1, x0:x1])
             else:
-                valid_mask = np.ones((hc, wc), dtype=bool)
+                ignore_crop = np.zeros((hc, wc), dtype=bool)
 
-            rgb01: np.ndarray | None = None
-            if has_rgb:
-                rgb01 = _decode_png_rgb01(self._file["images/rgb_png"][slot, v], (hc, wc))
+        # Section 4.5: object mask takes precedence over qualified exclusion mask.
+        if ignore_crop is not None:
+            excluded = ignore_crop & (~obj_mask) if obj_mask is not None else ignore_crop
+            valid_mask = ~excluded
+        else:
+            valid_mask = np.ones((hc, wc), dtype=bool)
 
-            depth_m: np.ndarray | None = None
-            if has_depth_png:
-                depth_m = _decode_png_depth_m(
-                    self._file["images/depth_png"][slot, v], (hc, wc), depth_unit_m=depth_unit_m
-                )
+        rgb01: np.ndarray | None = None
+        if raw.rgb_png is not None:
+            rgb01 = _decode_png_rgb01(raw.rgb_png, (hc, wc))
+
+        depth_m: np.ndarray | None = None
+        if raw.depth_png is not None:
+            depth_m = _decode_png_depth_m(raw.depth_png, (hc, wc), depth_unit_m=self._depth_unit_m)
+            invalid = (~np.isfinite(depth_m)) | (depth_m <= 0.0) | (~valid_mask)
+            depth_m[invalid] = 0.0
+        elif raw.depth_m_raw is not None:
+            if raw.depth_m_raw.size == 0:
+                depth_m = np.zeros((hc, wc), dtype=np.float32)
+            else:
+                if raw.depth_m_raw.size != hc * wc:
+                    raise EpisodeAccessError(
+                        f"{self.path}: depth_m size {raw.depth_m_raw.size} != crop area {hc * wc} "
+                        f"at slot={raw.slot}, cam={v}."
+                    )
+                depth_m = raw.depth_m_raw.reshape(hc, wc).copy()
                 invalid = (~np.isfinite(depth_m)) | (depth_m <= 0.0) | (~valid_mask)
                 depth_m[invalid] = 0.0
-            elif has_depth_m:
-                raw_d = np.asarray(self._file["images/depth_m"][slot, v], dtype=np.float32)
-                if raw_d.size == 0:
-                    depth_m = np.zeros((hc, wc), dtype=np.float32)
-                else:
-                    if raw_d.size != hc * wc:
-                        raise EpisodeAccessError(
-                            f"{self.path}: depth_m size {raw_d.size} != crop area {hc * wc} at slot={slot}, cam={v}."
-                        )
-                    depth_m = raw_d.reshape(hc, wc).copy()
-                    invalid = (~np.isfinite(depth_m)) | (depth_m <= 0.0) | (~valid_mask)
-                    depth_m[invalid] = 0.0
 
-            views.append(
-                RenderView(
-                    cam_index=v,
-                    name=self.camera_names[v],
-                    K_crop=K_crop,
-                    K_full=self.K_full[v].astype(np.float32),
-                    viewmat_model=self.camera_T_model[v].astype(np.float32),
-                    crop_xyxy=crop.astype(np.int32),
-                    image_size_hw=(full_h, full_w),
-                    height=hc,
-                    width=wc,
-                    rgb01=rgb01,
-                    depth_m=depth_m,
-                    object_mask=obj_mask,
-                    valid_mask=valid_mask,
-                    ignore_mask=ignore_crop,
-                )
-            )
+        return RenderView(
+            cam_index=v,
+            name=self.camera_names[v],
+            K_crop=K_crop.copy(),
+            K_full=self.K_full[v].astype(np.float32),
+            viewmat_model=self.camera_T_model[v].astype(np.float32),
+            crop_xyxy=crop.astype(np.int32),
+            image_size_hw=(full_h, full_w),
+            height=hc,
+            width=wc,
+            rgb01=rgb01,
+            depth_m=depth_m,
+            object_mask=obj_mask,
+            valid_mask=valid_mask,
+            ignore_mask=ignore_crop,
+        )
+
+    def read_frame_render_views(
+        self,
+        slot: int,
+        *,
+        camera_indices: Sequence[int] | None = None,
+    ) -> list[RenderView]:
+        """Read calibrated cropped render views for one admitted frame (all available or a chosen subset)."""
+        slot, _ = self._resolve_slot(slot)
+        if not self.has_images:
+            return []
+        cams = self.available_camera_indices(slot) if camera_indices is None else [int(v) for v in camera_indices]
+        views: list[RenderView] = []
+        for v in cams:
+            if not bool(self._avail_mask[slot, v]):
+                continue
+            raw = self.read_raw_render_view(slot, v)
+            views.append(self.decode_raw_render_view(raw))
         return views
 
     def read_controller(self) -> ControllerData | None:
         """Read the prescribed controller stream (optional for reconstruction-only files)."""
-        if "controller" not in self._file:
-            return None
-        grp = self._file["controller"]
-        frame_index = np.asarray(grp["frame_index"][:], dtype=np.int64)
-        gripper = np.asarray(grp["gripper"][:], dtype=np.float32)
-        pose_kind = _decode_str(grp["pose_kind"][()])
-        arm_id = _decode_str_array(grp["arm_id"][:])
-        time_ns = np.asarray(grp["time_ns"][:], dtype=np.int64) if "time_ns" in grp else None
-        full_gripper = np.asarray(grp["full_gripper"][:], dtype=np.float32) if "full_gripper" in grp else None
+        with self._io_lock:
+            if "controller" not in self._file:
+                return None
+            grp = self._file["controller"]
+            frame_index = np.asarray(grp["frame_index"][:], dtype=np.int64)
+            gripper = np.asarray(grp["gripper"][:], dtype=np.float32)
+            pose_kind = _decode_str(grp["pose_kind"][()])
+            arm_id = _decode_str_array(grp["arm_id"][:])
+            time_ns = np.asarray(grp["time_ns"][:], dtype=np.int64) if "time_ns" in grp else None
+            full_gripper = np.asarray(grp["full_gripper"][:], dtype=np.float32) if "full_gripper" in grp else None
         return ControllerData(
             frame_index=frame_index,
             gripper=gripper,
