@@ -76,7 +76,9 @@ if TYPE_CHECKING:
     from baseline.train_codec import FastEpisodeLoader, ObjectEpisodeDataset
 
 VALID_VIEW_SUPPORT_RULES = frozenset({"none", "views", "pixels", "both"})
+VALID_SUPPORT_MODES = frozenset({"legacy", "carbon"})
 
+DEFAULT_SUPPORT_MODE = "legacy"
 DEFAULT_SUPPORT_INSIDE_MIN = 0.02
 DEFAULT_SUPPORT_COVERAGE_MIN = 0.02
 DEFAULT_SUPPORT_COVERAGE_DILATE_PX = 5
@@ -85,6 +87,15 @@ DEFAULT_SUPPORT_UNKNOWN_CLOSE_PX = 4
 DEFAULT_SUPPORT_NEAR_PLANE = 0.02
 DEFAULT_SUPPORT_STATS_MAX_POINTS = 25_000
 DEFAULT_SUPPORT_UNKNOWN_MAX_POINTS = 100_000
+
+# Carbon section 1 exact parameters (vote_r1.final.md):
+CARBON_VOXEL_CELL_M = 0.005
+CARBON_MIN_NBR_POINTS = 5
+CARBON_MIN_HIT_PIXELS = 16
+CARBON_NEAR_PLANE_M = 0.05
+CARBON_COVERAGE_MIN = 0.05
+CARBON_COVERAGE_DILATE_K = 5
+CARBON_UNKNOWN_DILATE_K = 7
 
 DEFAULT_MONITOR_EVERY_UPDATES = 250
 DEFAULT_MONITOR_MAX_RECORDINGS = 64
@@ -98,17 +109,29 @@ class ViewSupportConfig:
     """Configuration for view-support filtering (Rule A) and unknown-pixel masking (Rule B)."""
 
     rule: str = "none"
+    mode: str = DEFAULT_SUPPORT_MODE
     inside_min: float = DEFAULT_SUPPORT_INSIDE_MIN
     coverage_min: float = DEFAULT_SUPPORT_COVERAGE_MIN
     coverage_dilate_px: int = DEFAULT_SUPPORT_COVERAGE_DILATE_PX
     unknown_dilate_px: int = DEFAULT_SUPPORT_UNKNOWN_DILATE_PX
     unknown_close_px: int = DEFAULT_SUPPORT_UNKNOWN_CLOSE_PX
     near_plane: float = DEFAULT_SUPPORT_NEAR_PLANE
+    voxel_cell_m: float = CARBON_VOXEL_CELL_M
+    min_nbr_points: int = CARBON_MIN_NBR_POINTS
+    min_hit_pixels: int = CARBON_MIN_HIT_PIXELS
+    carbon_near_plane: float = CARBON_NEAR_PLANE_M
+    carbon_coverage_min: float = CARBON_COVERAGE_MIN
+    carbon_coverage_dilate_k: int = CARBON_COVERAGE_DILATE_K
+    carbon_unknown_dilate_k: int = CARBON_UNKNOWN_DILATE_K
 
     def __post_init__(self) -> None:
         if self.rule not in VALID_VIEW_SUPPORT_RULES:
             raise ValueError(
                 f"Invalid view_support_rule={self.rule!r}; expected one of {sorted(VALID_VIEW_SUPPORT_RULES)}."
+            )
+        if self.mode not in VALID_SUPPORT_MODES:
+            raise ValueError(
+                f"Invalid support_mode={self.mode!r}; expected one of {sorted(VALID_SUPPORT_MODES)}."
             )
         if not (0.0 <= float(self.inside_min) <= 1.0):
             raise ValueError(f"support_inside_min must be in [0, 1], got {self.inside_min}.")
@@ -136,7 +159,18 @@ class ViewSupportConfig:
         return self.rule in ("pixels", "both")
 
     def cache_key(self) -> tuple[Any, ...]:
+        if self.mode == "carbon":
+            return (
+                "carbon",
+                round(float(self.voxel_cell_m), 6),
+                int(self.min_nbr_points),
+                int(self.min_hit_pixels),
+                round(float(self.carbon_near_plane), 6),
+                round(float(self.carbon_coverage_min), 6),
+                int(self.carbon_coverage_dilate_k),
+            )
         return (
+            "legacy",
             round(float(self.inside_min), 6),
             round(float(self.coverage_min), 6),
             int(self.coverage_dilate_px),
@@ -146,12 +180,20 @@ class ViewSupportConfig:
     def to_dict(self) -> dict[str, Any]:
         return {
             "rule": self.rule,
+            "mode": self.mode,
             "inside_min": float(self.inside_min),
             "coverage_min": float(self.coverage_min),
             "coverage_dilate_px": int(self.coverage_dilate_px),
             "unknown_dilate_px": int(self.unknown_dilate_px),
             "unknown_close_px": int(self.unknown_close_px),
             "near_plane": float(self.near_plane),
+            "voxel_cell_m": float(self.voxel_cell_m),
+            "min_nbr_points": int(self.min_nbr_points),
+            "min_hit_pixels": int(self.min_hit_pixels),
+            "carbon_near_plane": float(self.carbon_near_plane),
+            "carbon_coverage_min": float(self.carbon_coverage_min),
+            "carbon_coverage_dilate_k": int(self.carbon_coverage_dilate_k),
+            "carbon_unknown_dilate_k": int(self.carbon_unknown_dilate_k),
         }
 
 
@@ -169,6 +211,7 @@ class ViewSupportStats:
 
 
 _KERNEL_CACHE: dict[int, np.ndarray] = {}
+_SQ_KERNEL_CACHE: dict[int, np.ndarray] = {}
 
 
 def _ellipse_kernel(radius_px: int) -> np.ndarray:
@@ -179,6 +222,74 @@ def _ellipse_kernel(radius_px: int) -> np.ndarray:
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (sz, sz))
         _KERNEL_CACHE[r] = k
     return k
+
+
+def _square_kernel(size_px: int) -> np.ndarray:
+    s = int(size_px)
+    k = _SQ_KERNEL_CACHE.get(s)
+    if k is None:
+        k = np.ones((s, s), dtype=np.uint8)
+        _SQ_KERNEL_CACHE[s] = k
+    return k
+
+
+def filter_cloud_cells_3d(
+    xyz_model: np.ndarray,
+    *,
+    cell_m: float = CARBON_VOXEL_CELL_M,
+    min_nbr_points: int = CARBON_MIN_NBR_POINTS,
+) -> np.ndarray:
+    """Carbon section 1 3D support filter: bin into ``cell_m`` (5 mm) cells and keep occupied
+    cells whose 3x3x3 (15 mm) neighborhood contains at least ``min_nbr_points`` (5) points.
+
+    Returns ``(M, 3)`` float32 centers of kept cells in simulator meters.
+    """
+    xyz = np.asarray(xyz_model, dtype=np.float32)
+    if xyz.ndim != 2 or xyz.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    finite = np.all(np.isfinite(xyz), axis=1)
+    if not np.all(finite):
+        xyz = xyz[finite]
+    if xyz.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+
+    inv_cell = np.float32(1.0 / float(cell_m))
+    ijk = np.floor(xyz * inv_cell).astype(np.int32)
+    mins = ijk.min(axis=0)
+    rel = ijk - mins
+    spans = rel.max(axis=0) + 1
+    nx, ny, nz = int(spans[0]), int(spans[1]), int(spans[2])
+
+    # Guard against pathological out-of-workspace clouds (should not happen for in-bounds clouds).
+    if nx * ny * nz <= 64_000_000:
+        lin = (rel[:, 0] * ny + rel[:, 1]) * nz + rel[:, 2]
+        counts = np.bincount(lin, minlength=nx * ny * nz).reshape(nx, ny, nz)
+        pad = np.pad(counts, ((1, 1), (1, 1), (1, 1)), mode="constant")
+        s0 = pad[:-2, :, :] + pad[1:-1, :, :] + pad[2:, :, :]
+        s1 = s0[:, :-2, :] + s0[:, 1:-1, :] + s0[:, 2:, :]
+        nbr = s1[:, :, :-2] + s1[:, :, 1:-1] + s1[:, :, 2:]
+        keep = (counts > 0) & (nbr >= int(min_nbr_points))
+        ki, kj, kk = np.nonzero(keep)
+        if ki.size == 0:
+            return np.zeros((0, 3), dtype=np.float32)
+        kept_ijk = np.stack([ki, kj, kk], axis=1).astype(np.float32) + mins.astype(np.float32)
+        return (kept_ijk + np.float32(0.5)) * np.float32(cell_m)
+
+    # Sparse fallback for huge unbounded spans
+    uniq, cnts = np.unique(ijk, axis=0, return_counts=True)
+    cmap = {(int(r[0]), int(r[1]), int(r[2])): int(c) for r, c in zip(uniq, cnts)}
+    kept = []
+    for (cx, cy, cz) in cmap:
+        total = 0
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    total += cmap.get((cx + dx, cy + dy, cz + dz), 0)
+        if total >= int(min_nbr_points):
+            kept.append((cx, cy, cz))
+    if not kept:
+        return np.zeros((0, 3), dtype=np.float32)
+    return (np.asarray(kept, dtype=np.float32) + np.float32(0.5)) * np.float32(cell_m)
 
 
 def project_cloud_to_view(
@@ -241,8 +352,73 @@ def compute_view_support_stats(
     object_mask: np.ndarray | None,
     ignore_mask: np.ndarray | None,
     cfg: ViewSupportConfig,
+    precomputed_cell_centers: np.ndarray | None = None,
 ) -> ViewSupportStats:
     """Compute ``object_inside``, ``mask_coverage``, and Rule A usability for one camera."""
+    if cfg.mode == "carbon":
+        centers = (
+            precomputed_cell_centers
+            if precomputed_cell_centers is not None
+            else filter_cloud_cells_3d(
+                xyz_model,
+                cell_m=cfg.voxel_cell_m,
+                min_nbr_points=cfg.min_nbr_points,
+            )
+        )
+        u_in, v_in, n_total = project_cloud_to_view(
+            centers,
+            viewmat_model,
+            K_crop,
+            height,
+            width,
+            near_plane=cfg.carbon_near_plane,
+            max_points=None,
+        )
+        H, W = int(height), int(width)
+        P_v = np.zeros((H, W), dtype=bool)
+        if len(u_in) > 0:
+            P_v[v_in, u_in] = True
+        n_hit = int(P_v.sum())
+        object_inside = (float(n_hit) / float(max(H * W, 1)))
+
+        if n_hit < int(cfg.min_hit_pixels):
+            # Truly empty view (< 16 hit pixels): stays usable.
+            return ViewSupportStats(
+                cam_index=int(cam_index),
+                object_inside=object_inside,
+                mask_coverage=1.0,
+                usable=True,
+                n_points_total=n_total,
+                n_points_inside=n_hit,
+                n_points_unoccluded_inside=n_hit,
+            )
+
+        if object_mask is None:
+            mask_coverage = 1.0
+            usable = True
+        elif not bool(object_mask.any()):
+            mask_coverage = 0.0
+            usable = False
+        else:
+            obj_u8 = object_mask.astype(np.uint8)
+            if int(cfg.carbon_coverage_dilate_k) > 1:
+                obj_dil = cv2.dilate(obj_u8, _square_kernel(cfg.carbon_coverage_dilate_k)) > 0
+            else:
+                obj_dil = object_mask.astype(bool)
+            covered = int((P_v & obj_dil).sum())
+            mask_coverage = float(covered) / float(n_hit)
+            usable = mask_coverage >= float(cfg.carbon_coverage_min)
+
+        return ViewSupportStats(
+            cam_index=int(cam_index),
+            object_inside=object_inside,
+            mask_coverage=mask_coverage,
+            usable=usable,
+            n_points_total=n_total,
+            n_points_inside=n_hit,
+            n_points_unoccluded_inside=n_hit,
+        )
+
     u_in, v_in, n_total = project_cloud_to_view(
         xyz_model,
         viewmat_model,
@@ -311,6 +487,11 @@ def compute_frame_view_support_from_views(
     cfg: ViewSupportConfig,
 ) -> list[ViewSupportStats]:
     """Compute per-camera support statistics from already-decoded ``RenderView`` objects."""
+    centers = (
+        filter_cloud_cells_3d(xyz_model, cell_m=cfg.voxel_cell_m, min_nbr_points=cfg.min_nbr_points)
+        if cfg.mode == "carbon"
+        else None
+    )
     return [
         compute_view_support_stats(
             cam_index=v.cam_index,
@@ -322,6 +503,7 @@ def compute_frame_view_support_from_views(
             object_mask=v.object_mask,
             ignore_mask=v.ignore_mask,
             cfg=cfg,
+            precomputed_cell_centers=centers,
         )
         for v in render_views
     ]
@@ -340,6 +522,12 @@ def compute_frame_view_support_from_reader(
     if not avail_cams or not reader.has_images:
         return []
     assert reader.crop_xyxy is not None and reader._k_crops is not None
+
+    centers = (
+        filter_cloud_cells_3d(xyz_model, cell_m=cfg.voxel_cell_m, min_nbr_points=cfg.min_nbr_points)
+        if cfg.mode == "carbon"
+        else None
+    )
 
     raw_masks: list[tuple[int, np.ndarray | None, np.ndarray | None]] = []
     with reader._io_lock:
@@ -380,6 +568,7 @@ def compute_frame_view_support_from_reader(
             object_mask=obj_mask,
             ignore_mask=ignore_crop,
             cfg=cfg,
+            precomputed_cell_centers=centers,
         )
 
     if decode_pool is not None and len(raw_masks) > 1:
@@ -392,18 +581,27 @@ def select_usable_view_positions(
     *,
     render_views_per_step: int | None,
     view_draw_seed: int | None,
+    coupled_permutation: bool = False,
 ) -> tuple[list[int], int, bool]:
     """Draw up to ``render_views_per_step`` usable view positions under Rule A without repetition.
 
     Returns ``(chosen_positions, n_usable_views, adapted)`` where positions index ``supports``.
+    When ``coupled_permutation=True``, draws a single permutation over all ``len(supports)`` views
+    and takes the first ``render_views_per_step`` usable positions in that permutation order, so
+    filtered and unfiltered arms share identical view draws wherever the rule allows.
     """
-    usable_pos = [i for i, s in enumerate(supports) if s.usable]
+    usable_set = {i for i, s in enumerate(supports) if s.usable}
+    usable_pos = sorted(usable_set)
     n_usable = len(usable_pos)
     if n_usable == 0:
         return [], 0, False
     if render_views_per_step is None or int(render_views_per_step) <= 0 or int(render_views_per_step) >= n_usable:
         return list(usable_pos), n_usable, False
     rng = np.random.default_rng(view_draw_seed)
+    if coupled_permutation:
+        perm = rng.permutation(len(supports))
+        pick = [int(i) for i in perm if int(i) in usable_set][: int(render_views_per_step)]
+        return sorted(pick), n_usable, True
     pick = sorted(int(j) for j in rng.choice(n_usable, size=int(render_views_per_step), replace=False))
     return [usable_pos[j] for j in pick], n_usable, True
 
@@ -412,22 +610,44 @@ def compute_unknown_pixel_mask(
     view: RenderView,
     xyz_model: np.ndarray,
     cfg: ViewSupportConfig,
+    *,
+    precomputed_cell_centers: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Compute the Rule B ``unknown`` pixel mask ``bool (H, W)`` for one camera crop.
-
-    Definition:
-        ``unknown = (close(dilate(project(xyz_model))) & ~object_mask) | (~view.valid_mask)``
-
-    - Every point in ``xyz_model`` with ``z > cfg.near_plane`` projects regardless of depth.
-    - Dilation (``unknown_dilate_px``) and morphological closing (``unknown_close_px``) fill
-      inter-point surface pinholes while preserving true background interiors of loops/coils.
-    - ``object_mask`` pixels are never marked unknown (known foreground stays supervised).
-    - Existing exclusion pixels (``~view.valid_mask``, e.g. robot occlusion) are included in
-      ``unknown``.
-    - Background pixels outside both the projected cloud and exclusions remain ``unknown=False``
-      (supervised as black background).
-    """
+    """Compute the Rule B ``unknown`` pixel mask ``bool (H, W)`` for one camera crop."""
     H, W = int(view.height), int(view.width)
+    if cfg.mode == "carbon":
+        centers = (
+            precomputed_cell_centers
+            if precomputed_cell_centers is not None
+            else filter_cloud_cells_3d(
+                xyz_model,
+                cell_m=cfg.voxel_cell_m,
+                min_nbr_points=cfg.min_nbr_points,
+            )
+        )
+        u_in, v_in, _ = project_cloud_to_view(
+            centers,
+            view.viewmat_model,
+            view.K_crop,
+            H,
+            W,
+            near_plane=cfg.carbon_near_plane,
+            max_points=None,
+        )
+        proj = np.zeros((H, W), dtype=np.uint8)
+        if len(u_in) > 0:
+            proj[v_in, u_in] = 1
+            if int(cfg.carbon_unknown_dilate_k) > 1:
+                proj = cv2.dilate(proj, _square_kernel(cfg.carbon_unknown_dilate_k))
+        proj_bool = proj > 0
+        existing_excl = ~view.valid_mask
+        if view.object_mask is not None:
+            om = view.object_mask.astype(bool)
+            unknown = (proj_bool | existing_excl) & (~om)
+        else:
+            unknown = proj_bool | existing_excl
+        return np.ascontiguousarray(unknown)
+
     u_in, v_in, _ = project_cloud_to_view(
         xyz_model,
         view.viewmat_model,
@@ -507,6 +727,103 @@ def inpaint_unknown_detached(
     return out.permute(0, 2, 3, 1).to(dtype=target.dtype)
 
 
+def _area_balanced_weight_map(
+    valid_hw: torch.Tensor,
+    obj_hw: torch.Tensor | None,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Return ``(1, H, W)`` weight map giving object and valid background equal total weight."""
+    valid_f = valid_hw.to(dtype)
+    if obj_hw is None:
+        return valid_f.unsqueeze(0)
+    om = obj_hw.bool() & valid_hw
+    n_fg = float(om.sum().item())
+    n_bg = float((valid_hw & (~om)).sum().item())
+    if n_fg > 0.0 and n_bg > 0.0:
+        w_fg = n_bg / n_fg
+        wmap = torch.where(om, valid_f * w_fg, valid_f)
+        return wmap.unsqueeze(0)
+    return valid_f.unsqueeze(0)
+
+
+def render_round_loss_area_balanced(
+    gaussians: dict[str, torch.Tensor],
+    cams: list[dict[str, Any]],
+    *,
+    lpips_fn=None,
+    use_ssim: bool = True,
+    bg: dict[str, torch.Tensor] | None = None,
+    gripper_weight: float = 1.0,
+    gripper_lpips_weight: float = 0.0,
+    keep_grad: bool = False,
+):
+    """Area-balanced (no rim) wrapper around released ``models/gsplat_render_loss.py`` primitives.
+
+    Gives masked foreground and valid background identical total weight in each view (50/50),
+    without modifying ``models/gsplat_render_loss.py``.
+    """
+    g = concat_gaussians(gaussians, bg) if bg is not None else gaussians
+    rgb01 = (g["rgb"].clamp(-1, 1) + 1) * 0.5
+    rl1 = g["xyz"].new_zeros(())
+    lp = g["xyz"].new_zeros(())
+    dss = g["xyz"].new_zeros(())
+    rends: list[torch.Tensor] = []
+    alphas: list[torch.Tensor] = []
+    _lp_full: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    n_active = 0
+
+    for cam in cams:
+        valid_hw = cam["valid"].bool()
+        if not bool(valid_hw.any()):
+            continue
+        n_active += 1
+        _dt = cam.get("bg_img") is not None and cam.get("bg_depth") is not None
+        _r = render_gaussians(
+            g["xyz"],
+            g["scale"],
+            g["opacity"],
+            rgb01,
+            cam["viewmat"].unsqueeze(0),
+            cam["K"].unsqueeze(0),
+            cam["W"],
+            cam["H"],
+            quats=g.get("quat"),
+            sh1=g.get("sh1"),
+            with_depth=_dt,
+        )
+        rendered, alpha = (_r[0], _r[1])
+        if _dt:
+            rendered = depth_composite(rendered, alpha, _r[2], cam["bg_img"], cam["bg_depth"], cam["bg_alpha"])
+        elif cam.get("bg_img") is not None:
+            rendered = rendered + (1.0 - alpha) * cam["bg_img"].unsqueeze(0)
+
+        target = cam["rgb"].unsqueeze(0)
+        valid = valid_hw.unsqueeze(0)
+        wmap = _area_balanced_weight_map(valid_hw, cam.get("obj"), rendered.dtype)
+        wmap = gripper_weight_map(wmap, cam.get("gripper"), valid_hw, gripper_weight)
+
+        rl1 = rl1 + render_l1_loss(rendered, target, valid_mask=wmap)
+        if lpips_fn is not None and LPIPS_BATCHED:
+            _lp_full.append((rendered, target, valid))
+        elif lpips_fn is not None:
+            lp = lp + lpips_masked_loss(rendered, target, valid, lpips_fn)
+        if use_ssim:
+            dss = dss + ssim_masked_loss(rendered, target, weight_map=wmap)
+
+        rends.append(rendered[0] if keep_grad else rendered[0].detach())
+        alphas.append(alpha[0].detach())
+
+    if _lp_full:
+        if len({(a.shape[1], a.shape[2]) for (a, _, _) in _lp_full}) == 1:
+            lp = lp + lpips_batched(_lp_full, lpips_fn).sum()
+        else:
+            for a, b, m in _lp_full:
+                lp = lp + lpips_masked_loss(a, b, m, lpips_fn)
+
+    denom = max(n_active, 1)
+    return (rl1 / denom, lp / denom, dss / denom, rends, alphas)
+
+
 def render_round_loss_with_support(
     gaussians: dict[str, torch.Tensor],
     cams: list[dict[str, Any]],
@@ -514,6 +831,7 @@ def render_round_loss_with_support(
     lpips_fn=None,
     obj_alpha: float = 0.0,
     obj_band_px: int = 0,
+    area_balance: bool = False,
     use_ssim: bool = False,
     bg: dict[str, torch.Tensor] | None = None,
     gripper_weight: float = 1.0,
@@ -572,7 +890,9 @@ def render_round_loss_with_support(
         target = cam["rgb"].unsqueeze(0)
         valid = valid_hw.unsqueeze(0)
         # Rule B: band_outside_valid is strictly False so excluded pixels never re-enter via dilation.
-        if obj_alpha > 0 and cam.get("obj") is not None:
+        if area_balance:
+            wmap = _area_balanced_weight_map(valid_hw, cam.get("obj"), rendered.dtype)
+        elif obj_alpha > 0 and cam.get("obj") is not None:
             objd = _dilate(cam["obj"], obj_band_px) if obj_band_px > 0 else cam["obj"]
             wmap = (valid_hw.to(rendered.dtype) * (1.0 + obj_alpha * objd.to(rendered.dtype))).unsqueeze(0)
         else:
@@ -672,12 +992,20 @@ class ObjectVisibilityMonitor:
         # Always evaluate supported-view overlap using active coverage thresholds even when rule == "none".
         self.overlap_support_cfg = ViewSupportConfig(
             rule="views",
+            mode=support_cfg.mode,
             inside_min=support_cfg.inside_min,
             coverage_min=support_cfg.coverage_min,
             coverage_dilate_px=support_cfg.coverage_dilate_px,
             unknown_dilate_px=support_cfg.unknown_dilate_px,
             unknown_close_px=support_cfg.unknown_close_px,
             near_plane=support_cfg.near_plane,
+            voxel_cell_m=support_cfg.voxel_cell_m,
+            min_nbr_points=support_cfg.min_nbr_points,
+            min_hit_pixels=support_cfg.min_hit_pixels,
+            carbon_near_plane=support_cfg.carbon_near_plane,
+            carbon_coverage_min=support_cfg.carbon_coverage_min,
+            carbon_coverage_dilate_k=support_cfg.carbon_coverage_dilate_k,
+            carbon_unknown_dilate_k=support_cfg.carbon_unknown_dilate_k,
         )
         self.out_path = Path(out_dir) / "visibility_monitor.jsonl"
         self.max_views_per_frame = max(1, int(max_views_per_frame))
