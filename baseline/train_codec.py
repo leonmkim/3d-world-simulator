@@ -68,6 +68,23 @@ from baseline.episode import (
     RenderView,
     WorkspaceBounds,
 )
+from baseline.view_support import (
+    DEFAULT_MONITOR_EVERY_UPDATES,
+    DEFAULT_MONITOR_MAX_RECORDINGS,
+    DEFAULT_SUPPORT_COVERAGE_DILATE_PX,
+    DEFAULT_SUPPORT_COVERAGE_MIN,
+    DEFAULT_SUPPORT_INSIDE_MIN,
+    DEFAULT_SUPPORT_UNKNOWN_CLOSE_PX,
+    DEFAULT_SUPPORT_UNKNOWN_DILATE_PX,
+    VALID_VIEW_SUPPORT_RULES,
+    ObjectVisibilityMonitor,
+    ViewSupportConfig,
+    compute_frame_view_support_from_reader,
+    compute_frame_view_support_from_views,
+    compute_unknown_pixel_mask,
+    render_round_loss_with_support,
+    select_usable_view_positions,
+)
 from models.gsplat_render_loss import render_depth_loss, render_round_loss
 from models.losses import (
     compute_occupancy_loss,
@@ -138,9 +155,12 @@ CURVE_COLUMNS = (
     "empty_head",
     "used_gt_seeds",
     "n_seeds",
+    "n_usable_views",
     "n_render_views",
     "n_depth_views",
+    "render_skipped_no_usable_views",
     "view_sampling_adaptation",
+    "view_support_rule",
     "noise_std",
     "sample_seed",
     "consistency_seed",
@@ -1224,6 +1244,7 @@ class PreparedStep:
     total_available_views: int
     sampled_view_indices: list[int]
     view_sampling_adaptation: bool
+    n_usable_views: int | None = None
 
 
 def plan_step_spec(
@@ -1317,19 +1338,64 @@ class FastEpisodeLoader:
         need_views: bool,
         render_views_per_step: int | None,
         view_draw_seed: int | None,
+        frame_points: FramePointCloud | None = None,
+        view_support: ViewSupportConfig | None = None,
     ) -> tuple[list[RenderView], int, list[int], bool]:
+        views, total_avail, chosen_pos, adapted, _ = self.get_selected_render_views_with_support(
+            ds_idx,
+            need_views=need_views,
+            render_views_per_step=render_views_per_step,
+            view_draw_seed=view_draw_seed,
+            frame_points=frame_points,
+            view_support=view_support,
+        )
+        return views, total_avail, chosen_pos, adapted
+
+    def get_selected_render_views_with_support(
+        self,
+        ds_idx: int,
+        *,
+        need_views: bool,
+        render_views_per_step: int | None,
+        view_draw_seed: int | None,
+        frame_points: FramePointCloud | None = None,
+        view_support: ViewSupportConfig | None = None,
+    ) -> tuple[list[RenderView], int, list[int], bool, int]:
         ei, slot = self.dataset.index[int(ds_idx)]
         with self.dataset.acquire_reader(ei) as reader:
             avail_cams = reader.available_camera_indices(slot)
             total_avail = len(avail_cams)
             if not need_views or total_avail == 0:
-                return [], total_avail, [], False
+                return [], total_avail, [], False, total_avail
 
-            chosen_pos, adapted = _choose_view_positions(
-                total_avail,
-                render_views_per_step=render_views_per_step,
-                view_draw_seed=view_draw_seed,
-            )
+            if view_support is not None and view_support.filter_views:
+                sup_key = (self.cache_namespace, "view_support", ei, slot, view_support.cache_key())
+                supports = self.cache.get(sup_key)
+                if supports is None:
+                    pts = frame_points if frame_points is not None else self.get_frame_points(ds_idx)[0]
+                    supports = compute_frame_view_support_from_reader(
+                        reader,
+                        slot,
+                        pts.xyz_model_in_bounds,
+                        avail_cams,
+                        view_support,
+                        decode_pool=self._decode_pool,
+                    )
+                    self.cache.put(sup_key, supports, 64 * max(len(supports), 1))
+                chosen_pos, n_usable, adapted = select_usable_view_positions(
+                    supports,
+                    render_views_per_step=render_views_per_step,
+                    view_draw_seed=view_draw_seed,
+                )
+            else:
+                n_usable = total_avail
+                chosen_pos, adapted = _choose_view_positions(
+                    total_avail,
+                    render_views_per_step=render_views_per_step,
+                    view_draw_seed=view_draw_seed,
+                )
+            if not chosen_pos:
+                return [], total_avail, [], False, n_usable
             chosen_cams = [avail_cams[i] for i in chosen_pos]
             raws: list[RawRenderViewPayload] = []
             for cam_idx in chosen_cams:
@@ -1344,7 +1410,7 @@ class FastEpisodeLoader:
                 views = list(self._decode_pool.map(reader.decode_raw_render_view, raws))
             else:
                 views = [reader.decode_raw_render_view(raw) for raw in raws]
-            return views, total_avail, chosen_pos, adapted
+            return views, total_avail, chosen_pos, adapted, n_usable
 
     def prepare_step(
         self,
@@ -1357,6 +1423,7 @@ class FastEpisodeLoader:
         max_points: int,
         max_consistency_points: int = DEFAULT_MAX_CONSISTENCY_POINTS,
         render_views_per_step: int | None = None,
+        view_support: ViewSupportConfig | None = None,
     ) -> PreparedStep:
         ei, _ = self.dataset.index[int(spec.ds_idx)]
         pts, _ = self.get_frame_points(spec.ds_idx)
@@ -1370,11 +1437,13 @@ class FastEpisodeLoader:
             consistency_seed=spec.consistency_seed,
             color_transform=spec.color_transform,
         )
-        selected_views, total_avail, sampled_indices, adapted = self.get_selected_render_views(
+        selected_views, total_avail, sampled_indices, adapted, n_usable = self.get_selected_render_views_with_support(
             spec.ds_idx,
             need_views=bool(phase.seed_active),
             render_views_per_step=(render_views_per_step if train else None),
             view_draw_seed=spec.view_draw_seed,
+            frame_points=pts,
+            view_support=view_support,
         )
         return PreparedStep(
             spec=spec,
@@ -1385,6 +1454,7 @@ class FastEpisodeLoader:
             total_available_views=total_avail,
             sampled_view_indices=sampled_indices,
             view_sampling_adaptation=adapted,
+            n_usable_views=n_usable,
         )
 
 
@@ -1403,6 +1473,7 @@ def iter_epoch_prepared_steps(
     render_views_per_step: int | None,
     prefetch_steps: int = DEFAULT_PREFETCH_STEPS,
     max_consistency_points: int = DEFAULT_MAX_CONSISTENCY_POINTS,
+    view_support: ViewSupportConfig | None = None,
 ) -> Iterator[PreparedStep]:
     """Yield ``PreparedStep`` objects for ``range(ep_start_step, iters)``, optionally prefetched on a background thread.
 
@@ -1422,6 +1493,7 @@ def iter_epoch_prepared_steps(
                 max_points=max_points,
                 max_consistency_points=max_consistency_points,
                 render_views_per_step=render_views_per_step,
+                view_support=view_support,
             )
         return
 
@@ -1444,6 +1516,7 @@ def iter_epoch_prepared_steps(
                 max_points=max_points,
                 max_consistency_points=max_consistency_points,
                 render_views_per_step=render_views_per_step,
+                view_support=view_support,
             )
         )
 
@@ -1490,6 +1563,8 @@ def compute_step_loss(
     latent_noise_max: float = DEFAULT_LATENT_NOISE_MAX,
     prepared_points: PreparedPointInputs | None = None,
     preselected_views: tuple[Sequence[RenderView], int, list[int], bool] | None = None,
+    view_support: ViewSupportConfig | None = None,
+    n_usable_views_override: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Compute one batch-size-1 full-precision object-only loss step.
 
@@ -1619,11 +1694,15 @@ def compute_step_loss(
     n_gaussians = 0
     n_render_views = 0
     n_depth_views = 0
+    total_avail_views = int(preselected_views[1]) if preselected_views is not None else len(render_views)
+    n_usable_views = int(n_usable_views_override) if n_usable_views_override is not None else total_avail_views
+    render_skipped_no_usable_views = False
     used_gt_seeds = False
     empty_head = False
     sampled_view_indices: list[int] = []
     sampled_view_names: list[str] = []
     view_sampling_adaptation = False
+    vs_cfg = view_support if view_support is not None else ViewSupportConfig()
 
     if phase.seed_active:
         pred_mask = occ_logits[-1].detach() > 0.0
@@ -1696,6 +1775,17 @@ def compute_step_loss(
                 selected_views = list(preselected_views[0])
                 sampled_view_indices = list(preselected_views[2])
                 view_sampling_adaptation = bool(preselected_views[3])
+            elif vs_cfg.filter_views:
+                supports = compute_frame_view_support_from_views(
+                    render_views, frame_points.xyz_model_in_bounds, vs_cfg
+                )
+                chosen_pos, n_usable_views, view_sampling_adaptation = select_usable_view_positions(
+                    supports,
+                    render_views_per_step=render_views_per_step if train else None,
+                    view_draw_seed=view_draw_seed,
+                )
+                selected_views = [render_views[i] for i in chosen_pos]
+                sampled_view_indices = chosen_pos
             else:
                 selected_views, sampled_view_indices, view_sampling_adaptation = _select_views(
                     render_views,
@@ -1703,13 +1793,19 @@ def compute_step_loss(
                     view_draw_seed=view_draw_seed,
                 )
             sampled_view_names = [v.name for v in selected_views]
+            render_skipped_no_usable_views = bool(vs_cfg.filter_views and total_avail_views > 0 and n_usable_views == 0)
 
             rcams: list[dict[str, Any]] = []
             dcams: list[dict[str, Any]] = []
             for v in selected_views:
                 K_t = torch.from_numpy(v.K_crop).to(device)
                 vm_t = torch.from_numpy(v.viewmat_model).to(device)
-                valid_t = torch.from_numpy(v.valid_mask).to(device)
+                if vs_cfg.mask_pixels:
+                    unknown_mask = compute_unknown_pixel_mask(v, frame_points.xyz_model_in_bounds, vs_cfg)
+                    valid_np = ~unknown_mask
+                else:
+                    valid_np = v.valid_mask
+                valid_t = torch.from_numpy(valid_np).to(device)
                 if not geometry_only and v.rgb01 is not None:
                     rgb_v = torch.from_numpy(v.rgb01).to(device)
                     if not ct.is_identity:
@@ -1740,19 +1836,33 @@ def compute_step_loss(
                     raise RuntimeError(
                         "Real VGG16 lpips_fn is required for RGB rendering supervision (Update 4); got None."
                     )
-                render_l1, render_lpips, render_dssim, _, _ = render_round_loss(
-                    fg,
-                    rcams,
-                    lpips_fn=lpips_fn,
-                    obj_alpha=float(render_obj_alpha),
-                    obj_band_px=int(render_obj_band_px),
-                    band_outside_valid=DEFAULT_RENDER_BAND_OUTSIDE_VALID,
-                    use_ssim=True,
-                    bg=None,
-                    gripper_weight=1.0,
-                    gripper_lpips_weight=0.0,
-                    keep_grad=False,
-                )
+                if vs_cfg.mask_pixels:
+                    render_l1, render_lpips, render_dssim, _, _ = render_round_loss_with_support(
+                        fg,
+                        rcams,
+                        lpips_fn=lpips_fn,
+                        obj_alpha=float(render_obj_alpha),
+                        obj_band_px=int(render_obj_band_px),
+                        use_ssim=True,
+                        bg=None,
+                        gripper_weight=1.0,
+                        gripper_lpips_weight=0.0,
+                        keep_grad=False,
+                    )
+                else:
+                    render_l1, render_lpips, render_dssim, _, _ = render_round_loss(
+                        fg,
+                        rcams,
+                        lpips_fn=lpips_fn,
+                        obj_alpha=float(render_obj_alpha),
+                        obj_band_px=int(render_obj_band_px),
+                        band_outside_valid=DEFAULT_RENDER_BAND_OUTSIDE_VALID,
+                        use_ssim=True,
+                        bg=None,
+                        gripper_weight=1.0,
+                        gripper_lpips_weight=0.0,
+                        keep_grad=False,
+                    )
             if dcams:
                 # Pooling with post-pool exclusion masking already applied via pool_valid_depth (m2).
                 render_depth, _ = render_depth_loss(
@@ -1794,15 +1904,18 @@ def compute_step_loss(
         "n_seeds_observed": n_seeds_observed,
         "n_seeds_union": n_seeds_union,
         "n_gaussians": n_gaussians,
-        "total_available_views": int(preselected_views[1]) if preselected_views is not None else len(render_views),
+        "total_available_views": total_avail_views,
+        "n_usable_views": int(n_usable_views),
         "n_render_views": n_render_views,
         "n_depth_views": n_depth_views,
+        "render_skipped_no_usable_views": render_skipped_no_usable_views,
         "view_sampling_adaptation": view_sampling_adaptation,
+        "view_support_rule": vs_cfg.rule,
         "sampled_view_indices": sampled_view_indices,
         "sampled_view_names": sampled_view_names,
         "render_obj_alpha": float(render_obj_alpha),
         "render_obj_band_px": int(render_obj_band_px),
-        "render_band_outside_valid": DEFAULT_RENDER_BAND_OUTSIDE_VALID,
+        "render_band_outside_valid": False if vs_cfg.mask_pixels else DEFAULT_RENDER_BAND_OUTSIDE_VALID,
         "noise_std": float(noise_std),
         "consistency_empty_fallback": cons_fallback,
         "lpips_label": lpips_label if (phase.seed_active and n_render_views > 0) else "inactive",
@@ -1866,6 +1979,24 @@ class TrainConfig:
     encoder_lr: float | None = None
     decoder_lr: float | None = None
     head_lr: float | None = None
+    view_support_rule: str = "none"
+    support_inside_min: float = DEFAULT_SUPPORT_INSIDE_MIN
+    support_coverage_min: float = DEFAULT_SUPPORT_COVERAGE_MIN
+    support_coverage_dilate_px: int = DEFAULT_SUPPORT_COVERAGE_DILATE_PX
+    support_unknown_dilate_px: int = DEFAULT_SUPPORT_UNKNOWN_DILATE_PX
+    support_unknown_close_px: int = DEFAULT_SUPPORT_UNKNOWN_CLOSE_PX
+    monitor_every_updates: int = DEFAULT_MONITOR_EVERY_UPDATES
+    monitor_max_recordings: int = DEFAULT_MONITOR_MAX_RECORDINGS
+
+    def view_support_config(self) -> ViewSupportConfig:
+        return ViewSupportConfig(
+            rule=self.view_support_rule,
+            inside_min=self.support_inside_min,
+            coverage_min=self.support_coverage_min,
+            coverage_dilate_px=self.support_coverage_dilate_px,
+            unknown_dilate_px=self.support_unknown_dilate_px,
+            unknown_close_px=self.support_unknown_close_px,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -2642,6 +2773,7 @@ def train_loop(
 
         train_loader: FastEpisodeLoader | None = None
         val_loader: FastEpisodeLoader | None = None
+        view_support_cfg = train_cfg.view_support_config()
         if train_cfg.fast_loader:
             train_loader = FastEpisodeLoader(
                 train_ds,
@@ -2659,6 +2791,19 @@ def train_loop(
                     cache_namespace="val",
                 )
             )
+        visibility_monitor = (
+            ObjectVisibilityMonitor(
+                val_ds,
+                pos_mean=pos_mean,
+                pos_std=pos_std,
+                support_cfg=view_support_cfg,
+                out_dir=out,
+                val_loader=val_loader,
+                max_recordings=train_cfg.monitor_max_recordings,
+            )
+            if int(train_cfg.monitor_every_updates) >= 0
+            else None
+        )
 
         try:
             for epoch in range(start_epoch, train_cfg.n_epochs):
@@ -2690,6 +2835,7 @@ def train_loop(
                         color_aug=train_cfg.color_aug,
                         render_views_per_step=train_cfg.render_views_per_step,
                         prefetch_steps=train_cfg.prefetch_steps,
+                        view_support=view_support_cfg,
                     )
                 else:
                     step_iter = None
@@ -2743,6 +2889,8 @@ def train_loop(
                                     prepared.sampled_view_indices,
                                     prepared.view_sampling_adaptation,
                                 ),
+                                view_support=view_support_cfg,
+                                n_usable_views_override=prepared.n_usable_views,
                             )
                         else:
                             ds_idx, pass_index, pass_pos = frame_sampler.next()
@@ -2780,6 +2928,7 @@ def train_loop(
                                 render_obj_alpha=train_cfg.render_obj_alpha,
                                 render_obj_band_px=train_cfg.render_obj_band_px,
                                 latent_noise_max=train_cfg.latent_noise_max,
+                                view_support=view_support_cfg,
                             )
 
                         stepped = False
@@ -2855,6 +3004,21 @@ def train_loop(
                                 f"grad_norm={grad_norm}). Last valid checkpoint preserved at {ckpt_dir / 'last_valid.pth'}."
                             )
 
+                        if (
+                            visibility_monitor is not None
+                            and int(train_cfg.monitor_every_updates) > 0
+                            and global_step % int(train_cfg.monitor_every_updates) == 0
+                        ):
+                            visibility_monitor.evaluate(
+                                codec,
+                                global_step=global_step,
+                                epoch=epoch,
+                                phase_name=phase.name,
+                                trigger="periodic",
+                                seed_active=phase.seed_active,
+                                device=device,
+                            )
+
                         if train_cfg.checkpoint_every_updates > 0 and (
                             global_step % train_cfg.checkpoint_every_updates == 0
                         ):
@@ -2922,11 +3086,13 @@ def train_loop(
                         for vi in range(n_val):
                             if val_loader is not None:
                                 vpts, _ = val_loader.get_frame_points(vi)
-                                vviews, v_total_avail, v_sampled_idx, v_adapted = val_loader.get_selected_render_views(
+                                vviews, v_total_avail, v_sampled_idx, v_adapted, v_n_usable = val_loader.get_selected_render_views_with_support(
                                     vi,
                                     need_views=True,
                                     render_views_per_step=None,
                                     view_draw_seed=None,
+                                    frame_points=vpts,
+                                    view_support=view_support_cfg,
                                 )
                                 vprep = prepare_point_inputs(
                                     vpts,
@@ -2952,6 +3118,8 @@ def train_loop(
                                     render_obj_band_px=train_cfg.render_obj_band_px,
                                     prepared_points=vprep,
                                     preselected_views=(vviews, v_total_avail, v_sampled_idx, v_adapted),
+                                    view_support=view_support_cfg,
+                                    n_usable_views_override=v_n_usable,
                                 )
                             else:
                                 vpts, vviews, _ = val_ds.get_frame(vi)
@@ -2969,9 +3137,20 @@ def train_loop(
                                     consistency_seed=10_000 + vi,
                                     render_obj_alpha=train_cfg.render_obj_alpha,
                                     render_obj_band_px=train_cfg.render_obj_band_px,
+                                    view_support=view_support_cfg,
                                 )
                             val_losses.append(float(vcomp["total"]))
                     val_loss = float(np.mean(val_losses)) if val_losses else float("inf")
+                    if visibility_monitor is not None:
+                        visibility_monitor.evaluate(
+                            codec,
+                            global_step=global_step,
+                            epoch=epoch,
+                            phase_name=phase.name,
+                            trigger="validation",
+                            seed_active=phase.seed_active,
+                            device=device,
+                        )
 
                 mean_train = float(np.mean(train_losses)) if train_losses else float("nan")
                 mean_dt = float(np.mean(update_times)) if update_times else float("nan")
@@ -3129,6 +3308,54 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Worker threads for parallel PNG decoding when --fast-loader is enabled.",
     )
     p.add_argument(
+        "--view-support-rule",
+        choices=sorted(VALID_VIEW_SUPPORT_RULES),
+        default="none",
+        help="Missing/partial mask handling rule: none (default, bit-identical), views (Rule A), pixels (Rule B), or both.",
+    )
+    p.add_argument(
+        "--support-inside-min",
+        type=float,
+        default=DEFAULT_SUPPORT_INSIDE_MIN,
+        help="Rule A: minimum share of fused object cloud projecting inside a crop to require mask coverage (default 0.02).",
+    )
+    p.add_argument(
+        "--support-coverage-min",
+        type=float,
+        default=DEFAULT_SUPPORT_COVERAGE_MIN,
+        help="Rule A: minimum share of unoccluded projected cloud points on dilated object mask for a view to be usable (default 0.02).",
+    )
+    p.add_argument(
+        "--support-coverage-dilate-px",
+        type=int,
+        default=DEFAULT_SUPPORT_COVERAGE_DILATE_PX,
+        help="Dilation radius in pixels applied to object_mask when computing mask_coverage (default 5).",
+    )
+    p.add_argument(
+        "--support-unknown-dilate-px",
+        type=int,
+        default=DEFAULT_SUPPORT_UNKNOWN_DILATE_PX,
+        help="Rule B: dilation radius in pixels applied to projected cloud silhouette for unknown pixel mask (default 4).",
+    )
+    p.add_argument(
+        "--support-unknown-close-px",
+        type=int,
+        default=DEFAULT_SUPPORT_UNKNOWN_CLOSE_PX,
+        help="Rule B: morphological closing radius in pixels to fill surface pinholes in unknown pixel mask (default 4).",
+    )
+    p.add_argument(
+        "--monitor-every-updates",
+        type=int,
+        default=DEFAULT_MONITOR_EVERY_UPDATES,
+        help="Evaluate fixed-frame per-object/per-recording visibility monitor every N updates (default 250; 0 runs at validation only).",
+    )
+    p.add_argument(
+        "--monitor-max-recordings",
+        type=int,
+        default=DEFAULT_MONITOR_MAX_RECORDINGS,
+        help="Maximum recordings sampled by the visibility monitor (always includes at least one per unique object; default 64).",
+    )
+    p.add_argument(
         "--check-only",
         action="store_true",
         help="Run forward and backward gradient checks at epochs 0, 10, 20 WITHOUT updating any parameters.",
@@ -3198,6 +3425,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         prefetch_steps=args.prefetch_steps,
         decode_workers=args.decode_workers,
         max_open_readers=args.max_open_readers,
+        view_support_rule=args.view_support_rule,
+        support_inside_min=args.support_inside_min,
+        support_coverage_min=args.support_coverage_min,
+        support_coverage_dilate_px=args.support_coverage_dilate_px,
+        support_unknown_dilate_px=args.support_unknown_dilate_px,
+        support_unknown_close_px=args.support_unknown_close_px,
+        monitor_every_updates=args.monitor_every_updates,
+        monitor_max_recordings=args.monitor_max_recordings,
     )
 
     if args.check_only:

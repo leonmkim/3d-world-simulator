@@ -329,3 +329,23 @@ To support 1,500-recording pretraining and per-interaction fine-tuning without c
    - `load_object_codec_checkpoint(..., workspace_min_m=..., workspace_max_m=...)` applies `rebind_codec_workspace` immediately after `load_state_dict`.
    - `export_latents.py` refuses episodes whose workspace differs from the loaded codec by default (`EpisodeAccessError`), and accepts them only when explicitly requested via `--rebind-workspace` (Python `rebind_workspace=True`, optionally with `--workspace-min`/`--workspace-max`), recording `workspace_rebound=True` and the parent workspace bounds in HDF5 attributes while keeping parent `pos_mean`/`pos_std`.
    - `train_codec.py --init-from` likewise refuses a workspace mismatch unless `--rebind-workspace` is explicitly passed.
+
+## 8. Missing/Partial Object Mask Support (`baseline/view_support.py`) and Object Visibility Monitoring
+
+To prevent thin objects with missing or partial per-camera masks from collapsing to transparent Gaussians during rendering supervision while keeping `models/gsplat_render_loss.py` and `baseline/episode.py` untouched:
+
+- **Per-frame, per-camera support (computed at reading time from same-frame data only):**
+  - `object_inside`: fraction of the same-frame fused in-bounds point cloud projecting inside the camera crop (`z > 0.02` m; all points project regardless of self-occlusion depth).
+  - `mask_coverage`: fraction of unoccluded projected cloud points lying on `object_mask` dilated by `--support-coverage-dilate-px` (default `5` px). When `ignore_mask` is present (e.g. lab robot occlusion), occluded points are excluded from the denominator so robot occlusion does not falsely penalize valid object masks.
+  - `unknown` pixel mask: `close(dilate(project(xyz_model))) & ~object_mask | (~view.valid_mask)` using `--support-unknown-dilate-px` (default `4` px) and `--support-unknown-close-px` (default `4` px). Morphological closing fills surface pinholes between projected points while preserving true background interiors of loops/coils.
+- **Options (`--view-support-rule none|views|pixels|both`, default `none`):**
+  - `none`: bit-identical to `main`.
+  - `views` (Rule A): views with `object_inside > --support-inside-min` (default `0.02`) and `mask_coverage < --support-coverage-min` (default `0.02`) are excluded from rendering draws. Views into which the object does not project (`object_inside <= inside_min`) stay usable as truly empty views. If fewer than `--render-views-per-step` usable views remain, all remaining usable views are drawn without repetition; if zero remain, the update trains only geometric terms and records `n_usable_views=0`, `render_skipped_no_usable_views=True`. Both slow and fast loaders compute identical support stats and reproducible view draws (fast loader reads only tiny `images/object_png` / `images/ignore_png` masks and caches per-frame support).
+  - `pixels` (Rule B): `unknown` pixels are excluded from every image loss term via `render_round_loss_with_support` (wrapping unmodified `models/gsplat_render_loss.py`) and `pool_valid_depth`:
+    - Color L1 uses `band_outside_valid=False` so even the dilated foreground band (`obj_band_px=10`) has zero weight on excluded pixels.
+    - Windowed terms (11×11 SSIM and VGG16 LPIPS) replace excluded pixels in both `rendered` and `target` with `inpaint_unknown_detached(target, valid)` (a smooth detached pull-push continuation + harmonic relaxation from valid `target` pixels), avoiding artificial boundary edges while guaranteeing **identically zero gradient** on opacity and RGB from any excluded pixel.
+    - Background pixels outside both the projected cloud and exclusions remain supervised as black.
+  - `both`: applies Rule A and Rule B together.
+- **Fixed-frame object visibility monitoring (`ObjectVisibilityMonitor`):**
+  - Runs at every validation and every `--monitor-every-updates` (default `250`, `0` = validation only) on fixed per-recording/per-object frames under `torch.no_grad()` and `torch.random.fork_rng()` (never disturbing training mode or RNG).
+  - Logs per-object and per-recording `raw_particles`, `kept_particles`, `visible_fraction`, `median_opacity`, `max_opacity`, `voxel_iou`, and `supported_overlap` to `out_dir/visibility_monitor.jsonl`, and prints a `WARNING` line whenever an object with intact geometry (`voxel_iou >= 0.20`) has fewer than 10% of its particles visible during rendering phases.
