@@ -797,7 +797,12 @@ class ObjectEpisodeDataset:
         for idx in chosen:
             ei, slot = self.index[int(idx)]
             with self.acquire_reader(ei) as reader:
-                frame_cloud = reader.read_frame_points(slot)
+                frame_cloud = reader.read_frame_points(
+                    slot,
+                    include_aux=False,
+                    compact_in_bounds=True,
+                    need_rgb=False,
+                )
                 rec_id = reader.header.recording_id
             consumed.append((rec_id, int(frame_cloud.frame_index)))
             pts = frame_cloud.xyz_model_in_bounds
@@ -1138,7 +1143,12 @@ class FastEpisodeLoader:
         pts = self.cache.get(key)
         if pts is None:
             with self.dataset.acquire_reader(ei) as reader:
-                pts = reader.read_frame_points(slot, include_aux=False, compact_in_bounds=True)
+                pts = reader.read_frame_points(
+                    slot,
+                    include_aux=False,
+                    compact_in_bounds=True,
+                    decode_pool=self._decode_pool,
+                )
             self.cache.put(key, pts, pts.compact_nbytes)
             return pts, reader
         return pts, self.dataset.peek_reader(ei)
