@@ -4,23 +4,69 @@ This directory connects the released Deform360 dynamics model (`deform360/model.
 `deform360/data.py`, `deform360/prepare.py`, and `deform360/train.py`) to object-only
 latents and prescribed gripper trajectories without modifying any upstream file.
 
-## 1. One-Line Sprint Commands (Deform360)
+## 1. Sprint Procedure Commands (Deform360)
 
 All commands run with the site's read-only isolated Python 3.10 interpreter (`PY310`) and
-`PYTHONPATH="$FORK"`:
+`PYTHONPATH="$FORK"`.
 
-- **Build dynamics segments (released erosion order, default):**
-  ```bash
-  PYTHONPATH="$FORK" "$PY310" -B -m baseline.segments --latents "$LATENTS_DIR" --out "$SEGMENTS_DIR" --batch-size 8
-  ```
-- **Train dynamics (unmodified released Deform360 trainer):**
-  ```bash
-  PYTHONPATH="$FORK" "$PY310" -B -m deform360.train --latent-dir "$TRAIN_SEGMENTS" --val-latent-dir "$VAL_SEGMENTS" --out-dir "$DYN_RUN_DIR" --seed 0
-  ```
-- **Run open-loop rollout (restricted checkpoint load, explicit exclusive stop frame):**
-  ```bash
-  PYTHONPATH="$FORK" "$PY310" -B -m baseline.rollout --checkpoint "$DYN_RUN_DIR/checkpoints/model_239.pth" --seed-latents "$SEED_LATENTS_H5" --seed-episode "$SEED_EPISODE_H5" --stop-frame "$END_FRAME" --seed 0 --bf16 --out-latents "$OUT_LATENTS_H5" --out-trace "$OUT_TRACE_TSV"
-  ```
+### Approved Dynamics Schedules and Selected Checkpoints
+
+| Sprint run | Total updates | Epochs x `--iters` | `--ar-schedule` | `--ar-schedule-epochs` (cumulative ends) | `--save-interval` | Final-stage checkpoint |
+|---|---:|---|---|---|---|---|
+| **E** (40-frame clip) | 500 | `5 x 100` | `1 2 3 4 5` | `1 2 3 4 5` | `1` | `model_4.pth` |
+| **S1** (6 rope recordings) | 5,000 | `50 x 100` | `1 2 3 4 5` | `4 8 13 17 50` | `10` | `model_49.pth` |
+| **8,000-update runs** | 8,000 | `80 x 100` | `1 2 3 4 5` | `7 13 20 27 80` | `10` | `model_79.pth` |
+
+### Step 1 — Build Dynamics Segments (released erosion order, preserves pre-clip `development_train` spans)
+
+```bash
+PYTHONPATH="$FORK" "$PY310" -B -m baseline.segments --latents "$LATENTS_DIR" --out "$SEGMENTS_DIR" --batch-size 8
+```
+
+### Step 2 — Monitored, Seeded Dynamics Training (Sprint Wrappers Only)
+
+Do **not** invoke bare `python -m deform360.train` for sprint runs. Sprint training runs
+through the monitored wrapper so window draws are seeded across loader wraps, pre-step
+finiteness checks preserve `last_valid.pth`, and draw logs, noise draws, and curve files
+are recorded without editing `deform360/train.py`.
+
+- **GRASP (and resumable workstation runs) via `dyn_worker.py`:**
+  Set `DYN_WORKER="/mnt/data0/magna/belt_perception_runs/world_simulator_baseline_20261215/COORD/sprint1/S0_grasp/run_r1/runner/dyn_worker.py"`.
+  - **Run E (500 updates, selects `model_4.pth`):**
+    ```bash
+    PYTHONPATH="$FORK" "$PY310" -B "$DYN_WORKER" --run E --attempt "$ATTEMPT" --site "$SITE" --segments-dir "$TRAIN_SEGMENTS" --out-dir "$DYN_RUN_DIR" --parent-commit "$PARENT_SHA" --fork-commit "$FORK_SHA" --seed 1701 --iters 100 --ar-schedule 1 2 3 4 5 --ar-schedule-epochs 1 2 3 4 5 --save-interval 1
+    ```
+  - **Run S1 (5,000 updates, selects `model_49.pth`):**
+    ```bash
+    PYTHONPATH="$FORK" "$PY310" -B "$DYN_WORKER" --run S1 --attempt "$ATTEMPT" --site "$SITE" --segments-dir "$TRAIN_SEGMENTS" --out-dir "$DYN_RUN_DIR" --parent-commit "$PARENT_SHA" --fork-commit "$FORK_SHA" --seed 1701 --iters 100 --ar-schedule 1 2 3 4 5 --ar-schedule-epochs 4 8 13 17 50 --save-interval 10
+    ```
+  - **8,000-update runs (selects `model_79.pth`):**
+    ```bash
+    PYTHONPATH="$FORK" "$PY310" -B "$DYN_WORKER" --run "$RUN_ID" --attempt "$ATTEMPT" --site "$SITE" --segments-dir "$TRAIN_SEGMENTS" --out-dir "$DYN_RUN_DIR" --parent-commit "$PARENT_SHA" --fork-commit "$FORK_SHA" --seed 1701 --iters 100 --ar-schedule 1 2 3 4 5 --ar-schedule-epochs 7 13 20 27 80 --save-interval 10
+    ```
+- **Workstation wrapper (`dynamics_monitor_wrapper.py`, once its checkpoint-save recursion fix is cleared):**
+  Set `MON_WRAPPER="/mnt/data0/magna/belt_perception_runs/world_simulator_baseline_20261215/COORD/sprint1/E/run_r1/runner/dynamics_monitor_wrapper.py"`.
+  - **Run E (`model_4.pth`):**
+    ```bash
+    PYTHONPATH="$FORK" "$PY310" -B "$MON_WRAPPER" -- --latent-dir "$TRAIN_SEGMENTS" --val-latent-dir "$VAL_SEGMENTS" --out-dir "$DYN_RUN_DIR" --seed 1701 --iters 100 --ar-schedule 1 2 3 4 5 --ar-schedule-epochs 1 2 3 4 5 --save-interval 1
+    ```
+  - **Run S1 (`model_49.pth`):**
+    ```bash
+    PYTHONPATH="$FORK" "$PY310" -B "$MON_WRAPPER" -- --latent-dir "$TRAIN_SEGMENTS" --val-latent-dir "$VAL_SEGMENTS" --out-dir "$DYN_RUN_DIR" --seed 1701 --iters 100 --ar-schedule 1 2 3 4 5 --ar-schedule-epochs 4 8 13 17 50 --save-interval 10
+    ```
+  - **8,000-update runs (`model_79.pth`):**
+    ```bash
+    PYTHONPATH="$FORK" "$PY310" -B "$MON_WRAPPER" -- --latent-dir "$TRAIN_SEGMENTS" --val-latent-dir "$VAL_SEGMENTS" --out-dir "$DYN_RUN_DIR" --seed 1701 --iters 100 --ar-schedule 1 2 3 4 5 --ar-schedule-epochs 7 13 20 27 80 --save-interval 10
+    ```
+- **Reference only (NOT a sprint procedure):** Bare `PYTHONPATH="$FORK" "$PY310" -B -m deform360.train --latent-dir "$TRAIN_SEGMENTS" --val-latent-dir "$VAL_SEGMENTS" --out-dir "$DYN_RUN_DIR"` runs the unmodified upstream 120,000-update schedule (`240 epochs x 500 updates`, ending at `model_239.pth`) with unseeded window draws and without pre-step finiteness checks, draw logs, or curve output.
+
+### Step 3 — Open-Loop Rollout (Restricted Checkpoint Load, Explicit Exclusive `--stop-frame`)
+
+Set `SELECTED_CKPT` to the run's approved final-stage checkpoint (`$DYN_RUN_DIR/dynamics/checkpoints/model_4.pth` for E, `model_49.pth` for S1, `model_79.pth` for 8,000-update runs; or `$DYN_RUN_DIR/checkpoints/model_*.pth` for `dynamics_monitor_wrapper.py`):
+
+```bash
+PYTHONPATH="$FORK" "$PY310" -B -m baseline.rollout --checkpoint "$SELECTED_CKPT" --seed-latents "$SEED_LATENTS_H5" --seed-episode "$SEED_EPISODE_H5" --stop-frame "$STOP_FRAME" --seed 0 --bf16 --out-latents "$OUT_LATENTS_H5" --out-trace "$OUT_TRACE_TSV" --out-noise-log "$OUT_NOISE_TSV"
+```
 
 ## 2. Gripper Conventions and Action Vector
 
