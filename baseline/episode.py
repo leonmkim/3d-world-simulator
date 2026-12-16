@@ -17,6 +17,17 @@ import cv2
 import h5py
 import numpy as np
 
+from baseline.points_reconstruct import (
+    IMAGE_LAYOUT_TIGHT_CROP_V1,
+    POINTS_LAYOUT_RECONSTRUCT_V1,
+    ReconstructPointsMeta,
+    decode_tight_crop_arrays,
+    precompute_camera_lift_params,
+    read_reconstruct_points_meta,
+    reconstruct_frame_points_from_h5,
+    resolve_points_and_image_layouts,
+)
+
 FORMAT_VERSION = "wsim_episode_v1"
 
 # Process-wide lock serializing h5py/libhdf5 calls across threads and across readers.
@@ -183,11 +194,12 @@ class RawRenderViewPayload:
     rgb_png: np.ndarray | None
     depth_png: np.ndarray | None
     depth_m_raw: np.ndarray | None
+    tight_xyxy: np.ndarray | None = None
 
     @property
     def nbytes(self) -> int:
         total = 0
-        for arr in (self.obj_png, self.ignore_png, self.rgb_png, self.depth_png, self.depth_m_raw):
+        for arr in (self.obj_png, self.ignore_png, self.rgb_png, self.depth_png, self.depth_m_raw, self.tight_xyxy):
             if arr is not None:
                 total += int(arr.nbytes)
         return total
@@ -580,11 +592,16 @@ class EpisodeReader:
                 )
 
             self._frame_to_slot = {int(fi): slot for slot, fi in enumerate(self.frame_indices)}
-            self.point_offsets = np.asarray(self._file["points/offsets"][:], dtype=np.int64)
-            if len(self.point_offsets) != len(self.frame_indices) + 1:
-                raise EpisodeAccessError(
-                    f"{self.path}: points/offsets length {len(self.point_offsets)} != T+1 ({len(self.frame_indices) + 1})."
-                )
+            self.points_layout, self.image_layout = resolve_points_and_image_layouts(self._file, str(self.path))
+            self._has_tight_crop = self.image_layout == IMAGE_LAYOUT_TIGHT_CROP_V1
+            self._reconstruct_meta: ReconstructPointsMeta | None = None
+            self.point_offsets: np.ndarray | None = None
+            if self.points_layout != POINTS_LAYOUT_RECONSTRUCT_V1:
+                self.point_offsets = np.asarray(self._file["points/offsets"][:], dtype=np.int64)
+                if len(self.point_offsets) != len(self.frame_indices) + 1:
+                    raise EpisodeAccessError(
+                        f"{self.path}: points/offsets length {len(self.point_offsets)} != T+1 ({len(self.frame_indices) + 1})."
+                    )
 
             self.camera_names = _decode_str_array(self._file["cameras/name"][:])
             self.K_full = np.asarray(self._file["cameras/K"][:], dtype=np.float64)
@@ -601,6 +618,20 @@ class EpisodeReader:
                 raise EpisodeAccessError(
                     f"{self.path}: unexpected cameras/image_size_hw shape {self.image_size_hw.shape}."
                 )
+            self._camera_lift_params = (
+                precompute_camera_lift_params(self.K_full, self.camera_T_world)
+                if self.points_layout == POINTS_LAYOUT_RECONSTRUCT_V1
+                else None
+            )
+            if self.points_layout == POINTS_LAYOUT_RECONSTRUCT_V1:
+                self._reconstruct_meta = read_reconstruct_points_meta(
+                    self._file,
+                    str(self.path),
+                    len(self.frame_indices),
+                    self.n_cameras,
+                    color_available=self.header.color_available,
+                    image_layout=self.image_layout,
+                )
 
             # Map cameras once to simulator coordinates.
             self.camera_T_model = np.stack(
@@ -611,9 +642,15 @@ class EpisodeReader:
             self.crop_xyxy = (
                 np.asarray(self._file["images/crop_xyxy"][:], dtype=np.int32) if self.has_images else None
             )
-            self._has_rgb_points = self.header.color_available and ("points/rgb" in self._file)
-            self._has_camera_points = "points/camera" in self._file
-            self._has_uv_points = "points/uv" in self._file
+            self._has_rgb_points = self.header.color_available and (
+                self.points_layout == POINTS_LAYOUT_RECONSTRUCT_V1 or ("points/rgb" in self._file)
+            )
+            self._has_camera_points = (
+                self.points_layout == POINTS_LAYOUT_RECONSTRUCT_V1 or ("points/camera" in self._file)
+            )
+            self._has_uv_points = (
+                self.points_layout == POINTS_LAYOUT_RECONSTRUCT_V1 or ("points/uv" in self._file)
+            )
             self._has_avail = "exposures/available" in self._file
             if self._has_avail:
                 self._avail_mask = np.asarray(self._file["exposures/available"][:], dtype=np.uint8) > 0
@@ -684,27 +721,54 @@ class EpisodeReader:
         *,
         include_aux: bool = True,
         compact_in_bounds: bool = False,
+        need_rgb: bool = True,
+        verify_digest: bool = True,
+        decode_pool=None,
     ) -> FramePointCloud:
-        """Read one frame's complete lifted cloud and map it once into simulator coordinates."""
+        """Read (or reconstruct) one frame's lifted cloud and map it once into simulator coordinates."""
         slot, frame_index = self._resolve_slot(slot)
-        p0, p1 = int(self.point_offsets[slot]), int(self.point_offsets[slot + 1])
-        if p1 < p0:
-            raise EpisodeAccessError(f"{self.path}: corrupt points/offsets [{p0}, {p1}) at slot {slot}.")
-        with self._io_lock:
-            xyz_world = np.asarray(self._file["points/xyz"][p0:p1], dtype=np.float32)
-            rgb_u8: np.ndarray | None = (
-                np.asarray(self._file["points/rgb"][p0:p1], dtype=np.uint8) if self._has_rgb_points else None
+        n_total_override: int | None = None
+        if self.points_layout == POINTS_LAYOUT_RECONSTRUCT_V1:
+            assert self._reconstruct_meta is not None and self._camera_lift_params is not None and self.crop_xyxy is not None
+            xyz_world, rgb_u8, cam_idx, uv, n_total_override, _ = reconstruct_frame_points_from_h5(
+                h5_file=self._file,
+                io_lock=self._io_lock,
+                path_str=str(self.path),
+                slot=slot,
+                avail_mask_row=self._avail_mask[slot],
+                crop_xyxy=self.crop_xyxy,
+                lift_params=self._camera_lift_params,
+                depth_unit_m=self._depth_unit_m,
+                image_layout=self.image_layout,
+                color_available=self.header.color_available,
+                reconstruct_meta=self._reconstruct_meta,
+                include_aux=include_aux,
+                need_rgb=need_rgb,
+                verify_digest=verify_digest,
+                decode_pool=decode_pool,
             )
-            cam_idx = (
-                np.asarray(self._file["points/camera"][p0:p1], dtype=np.uint8)
-                if include_aux and self._has_camera_points
-                else None
-            )
-            uv = (
-                np.asarray(self._file["points/uv"][p0:p1], dtype=np.int32)
-                if include_aux and self._has_uv_points
-                else None
-            )
+        else:
+            assert self.point_offsets is not None
+            p0, p1 = int(self.point_offsets[slot]), int(self.point_offsets[slot + 1])
+            if p1 < p0:
+                raise EpisodeAccessError(f"{self.path}: corrupt points/offsets [{p0}, {p1}) at slot {slot}.")
+            with self._io_lock:
+                xyz_world = np.asarray(self._file["points/xyz"][p0:p1], dtype=np.float32)
+                rgb_u8 = (
+                    np.asarray(self._file["points/rgb"][p0:p1], dtype=np.uint8)
+                    if (need_rgb and self._has_rgb_points)
+                    else None
+                )
+                cam_idx = (
+                    np.asarray(self._file["points/camera"][p0:p1], dtype=np.uint8)
+                    if include_aux and self._has_camera_points
+                    else None
+                )
+                uv = (
+                    np.asarray(self._file["points/uv"][p0:p1], dtype=np.int32)
+                    if include_aux and self._has_uv_points
+                    else None
+                )
 
         if xyz_world.size == 0:
             xyz_world = np.zeros((0, 3), dtype=np.float32)
@@ -719,7 +783,7 @@ class EpisodeReader:
             in_bounds = finite & np.all((xyz_model >= lo) & (xyz_model <= hi), axis=1)
         else:
             in_bounds = np.zeros((0,), dtype=bool)
-        n_total = int(len(xyz_model))
+        n_total = int(len(xyz_model)) if n_total_override is None else int(n_total_override)
         n_in = int(in_bounds.sum())
         if compact_in_bounds:
             xyz_in = np.ascontiguousarray(xyz_model[in_bounds]) if n_in > 0 else np.zeros((0, 3), dtype=np.float32)
@@ -776,6 +840,11 @@ class EpisodeReader:
         if not bool(self._avail_mask[slot, v]):
             raise EpisodeAccessError(f"{self.path}: camera {v} is not marked available at slot {slot}.")
         with self._io_lock:
+            tight_xyxy = (
+                np.asarray(self._file["images/tight_crop_xyxy"][slot, v], dtype=np.int32)
+                if self._has_tight_crop
+                else None
+            )
             obj_png = np.asarray(self._file["images/object_png"][slot, v], dtype=np.uint8) if self._has_obj_png else None
             ignore_png = (
                 np.asarray(self._file["images/ignore_png"][slot, v], dtype=np.uint8) if self._has_ignore_png else None
@@ -797,6 +866,7 @@ class EpisodeReader:
             rgb_png=rgb_png,
             depth_png=depth_png,
             depth_m_raw=depth_m_raw,
+            tight_xyxy=tight_xyxy,
         )
 
     def decode_raw_render_view(self, raw: RawRenderViewPayload) -> RenderView:
@@ -808,10 +878,6 @@ class EpisodeReader:
         full_h, full_w = int(self.image_size_hw[v, 0]), int(self.image_size_hw[v, 1])
         K_crop, wc, hc = self._k_crops[v]
 
-        obj_mask: np.ndarray | None = None
-        if raw.obj_png is not None:
-            obj_mask = _decode_png_mask(raw.obj_png, (hc, wc))
-
         ignore_crop: np.ndarray | None = None
         if raw.ignore_png is not None:
             if raw.ignore_png.size > 0:
@@ -820,34 +886,50 @@ class EpisodeReader:
             else:
                 ignore_crop = np.zeros((hc, wc), dtype=bool)
 
-        # Section 4.5: object mask takes precedence over qualified exclusion mask.
-        if ignore_crop is not None:
-            excluded = ignore_crop & (~obj_mask) if obj_mask is not None else ignore_crop
-            valid_mask = ~excluded
-        else:
-            valid_mask = np.ones((hc, wc), dtype=bool)
-
-        rgb01: np.ndarray | None = None
-        if raw.rgb_png is not None:
-            rgb01 = _decode_png_rgb01(raw.rgb_png, (hc, wc))
-
-        depth_m: np.ndarray | None = None
-        if raw.depth_png is not None:
-            depth_m = _decode_png_depth_m(raw.depth_png, (hc, wc), depth_unit_m=self._depth_unit_m)
-            invalid = (~np.isfinite(depth_m)) | (depth_m <= 0.0) | (~valid_mask)
-            depth_m[invalid] = 0.0
-        elif raw.depth_m_raw is not None:
-            if raw.depth_m_raw.size == 0:
-                depth_m = np.zeros((hc, wc), dtype=np.float32)
+        if raw.tight_xyxy is not None:
+            rgb01, depth_m, obj_mask = decode_tight_crop_arrays(
+                crop_hw=(hc, wc),
+                tight_xyxy=raw.tight_xyxy,
+                depth_png=raw.depth_png,
+                obj_png=raw.obj_png,
+                rgb_png=raw.rgb_png,
+                depth_unit_m=self._depth_unit_m,
+            )
+            if ignore_crop is not None:
+                excluded = ignore_crop & (~obj_mask) if obj_mask is not None else ignore_crop
+                valid_mask = ~excluded
             else:
-                if raw.depth_m_raw.size != hc * wc:
-                    raise EpisodeAccessError(
-                        f"{self.path}: depth_m size {raw.depth_m_raw.size} != crop area {hc * wc} "
-                        f"at slot={raw.slot}, cam={v}."
-                    )
-                depth_m = raw.depth_m_raw.reshape(hc, wc).copy()
+                valid_mask = np.ones((hc, wc), dtype=bool)
+            if depth_m is not None:
                 invalid = (~np.isfinite(depth_m)) | (depth_m <= 0.0) | (~valid_mask)
                 depth_m[invalid] = 0.0
+        else:
+            obj_mask = _decode_png_mask(raw.obj_png, (hc, wc)) if raw.obj_png is not None else None
+            # Section 4.5: object mask takes precedence over qualified exclusion mask.
+            if ignore_crop is not None:
+                excluded = ignore_crop & (~obj_mask) if obj_mask is not None else ignore_crop
+                valid_mask = ~excluded
+            else:
+                valid_mask = np.ones((hc, wc), dtype=bool)
+
+            rgb01 = _decode_png_rgb01(raw.rgb_png, (hc, wc)) if raw.rgb_png is not None else None
+            depth_m = None
+            if raw.depth_png is not None:
+                depth_m = _decode_png_depth_m(raw.depth_png, (hc, wc), depth_unit_m=self._depth_unit_m)
+                invalid = (~np.isfinite(depth_m)) | (depth_m <= 0.0) | (~valid_mask)
+                depth_m[invalid] = 0.0
+            elif raw.depth_m_raw is not None:
+                if raw.depth_m_raw.size == 0:
+                    depth_m = np.zeros((hc, wc), dtype=np.float32)
+                else:
+                    if raw.depth_m_raw.size != hc * wc:
+                        raise EpisodeAccessError(
+                            f"{self.path}: depth_m size {raw.depth_m_raw.size} != crop area {hc * wc} "
+                            f"at slot={raw.slot}, cam={v}."
+                        )
+                    depth_m = raw.depth_m_raw.reshape(hc, wc).copy()
+                    invalid = (~np.isfinite(depth_m)) | (depth_m <= 0.0) | (~valid_mask)
+                    depth_m[invalid] = 0.0
 
         return RenderView(
             cam_index=v,

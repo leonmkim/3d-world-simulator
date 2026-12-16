@@ -960,15 +960,15 @@ def test_explicit_training_frame_subset_tsv_belt_like_never_reads_outside(tmp_pa
         orig_pts = reader.read_frame_points
         orig_views = reader.read_frame_render_views
 
-        def tracked_pts(slot: int):
+        def tracked_pts(slot: int, *args, **kwargs):
             f_idx = int(reader.frame_indices[slot])
             read_point_frames.append(f_idx)
-            return orig_pts(slot)
+            return orig_pts(slot, *args, **kwargs)
 
-        def tracked_views(slot: int):
+        def tracked_views(slot: int, *args, **kwargs):
             f_idx = int(reader.frame_indices[slot])
             read_view_frames.append(f_idx)
-            return orig_views(slot)
+            return orig_views(slot, *args, **kwargs)
 
         reader.read_frame_points = tracked_pts  # type: ignore[method-assign]
         reader.read_frame_render_views = tracked_views  # type: ignore[method-assign]
