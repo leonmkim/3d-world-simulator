@@ -93,6 +93,7 @@ DEFAULT_RENDER_OBJ_BAND_PX = 10
 DEFAULT_RENDER_BAND_OUTSIDE_VALID = False
 
 CURVE_COLUMNS = (
+    "attempt_id",
     "global_step",
     "epoch",
     "epoch_step",
@@ -563,6 +564,21 @@ def compute_norm_params_from_paths(
         return mean, std
 
 
+def pool_valid_depth(gt_depth: torch.Tensor, valid_mask: torch.Tensor, *, gt_minpool: int = 1) -> torch.Tensor:
+    """Apply the released minimum-pooling to valid positive depth, keeping excluded pixels strictly zero (m2)."""
+    valid = valid_mask.bool()
+    gt = torch.where(torch.isfinite(gt_depth) & (gt_depth > 0.0) & valid, gt_depth, torch.zeros_like(gt_depth))
+    if gt_minpool > 0:
+        k = 2 * int(gt_minpool) + 1
+        gmin = gt.clone()
+        gmin[gt <= 0.0] = float("inf")
+        gmin = -F.max_pool2d((-gmin).unsqueeze(0).unsqueeze(0), k, 1, int(gt_minpool))[0, 0]
+        gt = torch.where(torch.isfinite(gmin), gmin, torch.zeros_like(gmin))
+        # Re-apply qualified exclusion mask after pooling so excluded pixels stay excluded.
+        gt = torch.where(valid, gt, torch.zeros_like(gt))
+    return gt
+
+
 def _select_views(
     render_views: Sequence[RenderView],
     *,
@@ -731,6 +747,9 @@ def compute_step_loss(
     cd_total = cd_fwd = cd_bwd = cd_rgb = zero
     render_l1 = render_dssim = render_lpips = render_depth = zero
     n_seeds = 0
+    n_seeds_predicted = 0
+    n_seeds_observed = 0
+    n_seeds_union = 0
     n_gaussians = 0
     n_render_views = 0
     n_depth_views = 0
@@ -741,6 +760,13 @@ def compute_step_loss(
     view_sampling_adaptation = False
 
     if phase.seed_active:
+        pred_mask = occ_logits[-1].detach() > 0.0
+        obs_mask = occ_targets[-1] > 0.5
+        union_mask = pred_mask | obs_mask
+        n_seeds_predicted = int(pred_mask.sum().item())
+        n_seeds_observed = int(obs_mask.sum().item())
+        n_seeds_union = int(union_mask.sum().item())
+
         if override_seeds is not None:
             seeds = override_seeds.to(device=device, dtype=torch.long)
             used_gt_seeds = bool(use_gt_seeds_override) if use_gt_seeds_override is not None else False
@@ -753,7 +779,9 @@ def compute_step_loss(
             else:
                 seed_rng = np.random.default_rng(seed_choice_seed)
                 used_gt_seeds = bool(seed_rng.random() < gt_seed_prob)
-            seed_mask = (occ_targets[-1] > 0.5) if used_gt_seeds else (occ_logits[-1].detach() > 0.0)
+            # M1: on the observed-seed branch preserve the deduplicated union of observed
+            # and detached predicted occupancy (matching class_seeds.py), then apply cap.
+            seed_mask = union_mask if used_gt_seeds else pred_mask
             seeds = seed_mask[:, 0].nonzero(as_tuple=False).long()
             seed_cap = codec.cfg.max_seeds if max_seeds is None else int(max_seeds)
             if seeds.shape[0] > seed_cap:
@@ -829,8 +857,7 @@ def compute_step_loss(
                         )
                     )
                 if v.depth_m is not None:
-                    gt_d = torch.from_numpy(v.depth_m).to(device)
-                    gt_d = torch.where(torch.isfinite(gt_d) & (gt_d > 0.0) & valid_t, gt_d, torch.zeros_like(gt_d))
+                    gt_d = pool_valid_depth(torch.from_numpy(v.depth_m).to(device), valid_t, gt_minpool=1)
                     if bool((gt_d > 0.0).any()):
                         dcams.append(dict(K=K_t, viewmat=vm_t, gt=gt_d))
 
@@ -856,11 +883,12 @@ def compute_step_loss(
                     keep_grad=False,
                 )
             if dcams:
+                # Pooling with post-pool exclusion masking already applied via pool_valid_depth (m2).
                 render_depth, _ = render_depth_loss(
                     fg,
                     dcams,
                     bg=None,
-                    gt_minpool=1,
+                    gt_minpool=0,
                     min_alpha=0.05,
                 )
 
@@ -890,6 +918,9 @@ def compute_step_loss(
         "n_points_sampled": n_sampled,
         "n_points_consistency": n_consistency,
         "n_seeds": n_seeds,
+        "n_seeds_predicted": n_seeds_predicted,
+        "n_seeds_observed": n_seeds_observed,
+        "n_seeds_union": n_seeds_union,
         "n_gaussians": n_gaussians,
         "total_available_views": len(render_views),
         "n_render_views": n_render_views,
@@ -1151,6 +1182,63 @@ def load_training_checkpoint(
     }
 
 
+def allocate_attempt_id(out_dir: str | Path, explicit_attempt_id: str | None = None) -> str:
+    """Return an explicit or monotonically increasing attempt identifier for log disambiguation (m1)."""
+    out = Path(out_dir)
+    attempts_file = out / "attempts.jsonl"
+    if explicit_attempt_id:
+        return str(explicit_attempt_id)
+    count = 0
+    if attempts_file.is_file():
+        count = sum(1 for ln in attempts_file.read_text(encoding="utf-8").splitlines() if ln.strip())
+    return f"attempt_{count + 1:04d}"
+
+
+def save_epoch_checkpoints(
+    ckpt_dir: str | Path,
+    codec: ObjectCodec,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    *,
+    epoch: int,
+    epoch_step: int,
+    global_step: int,
+    val_loss: float,
+    best_val_loss: float,
+    save_interval: int,
+    pos_mean: np.ndarray,
+    pos_std: np.ndarray,
+    train_cfg: TrainConfig,
+    step_rng: np.random.Generator | None = None,
+    frame_sampler: FramePassSampler | None = None,
+) -> tuple[float, bool]:
+    """Resolve ``val_loss < best_val_loss`` FIRST, then write all epoch checkpoints with the updated best (M4)."""
+    cdir = Path(ckpt_dir)
+    improved = bool(np.isfinite(val_loss) and val_loss < best_val_loss)
+    updated_best = float(val_loss) if improved else float(best_val_loss)
+    if not parameters_are_finite(codec):
+        return updated_best, False
+    common = dict(
+        epoch=epoch,
+        epoch_step=epoch_step,
+        global_step=global_step,
+        best_val_loss=updated_best,
+        pos_mean=pos_mean,
+        pos_std=pos_std,
+        train_cfg=train_cfg,
+        completed_epoch=True,
+        step_rng=step_rng,
+        frame_sampler=frame_sampler,
+    )
+    save_checkpoint(cdir / "last_valid.pth", codec, optimizer, scheduler, **common)
+    save_checkpoint(cdir / "latest.pth", codec, optimizer, scheduler, **common)
+    if improved:
+        save_checkpoint(cdir / "best.pth", codec, optimizer, scheduler, **common)
+    if save_interval > 0 and (epoch + 1) % save_interval == 0:
+        save_checkpoint(cdir / f"model_{epoch}.pth", codec, optimizer, scheduler, **common)
+    return updated_best, improved
+
+
 def make_optimizer_and_scheduler(
     codec: ObjectCodec,
     cfg: TrainConfig,
@@ -1175,6 +1263,7 @@ def run_frozen_gradient_check(
     lpips_fn: nn.Module | None = None,
     lpips_label: str = "none",
     override_seeds: torch.Tensor | None = None,
+    use_gt_seeds_override: bool | None = True,
     color_transform: ColorTransform | None = None,
     render_views_per_step: int | None = None,
     render_obj_alpha: float = DEFAULT_RENDER_OBJ_ALPHA,
@@ -1207,7 +1296,7 @@ def run_frozen_gradient_check(
             noise_seed=300 + ep,
             view_draw_seed=400 + ep,
             seed_choice_seed=500 + ep,
-            use_gt_seeds_override=True,
+            use_gt_seeds_override=use_gt_seeds_override,
             override_seeds=override_seeds,
             render_views_per_step=render_views_per_step,
             render_obj_alpha=render_obj_alpha,
@@ -1278,6 +1367,7 @@ def train_loop(
     resume_path: str | Path | None = None,
     vgg_weights_path: str | Path | None = None,
     train_frames_tsv: str | Path | None = None,
+    attempt_id: str | None = None,
     on_update_hook: Callable[[dict[str, Any]], None] | None = None,
 ) -> Path:
     """Complete monitored, resumable training loop (invoked only after training authorization)."""
@@ -1342,6 +1432,7 @@ def train_loop(
         start_epoch_step = 0
         global_step = 0
         best_val = float("inf")
+        resumed_from: str | None = None
 
         if resume_path is not None:
             r_path = Path(resume_path)
@@ -1359,6 +1450,7 @@ def train_loop(
                     step_rng=step_rng,
                     frame_sampler=frame_sampler,
                 )
+                resumed_from = str(r_path)
                 pos_mean, pos_std = restored["pos_mean"], restored["pos_std"]
                 global_step = restored["global_step"]
                 best_val = restored["best_val_loss"]
@@ -1368,6 +1460,23 @@ def train_loop(
                 else:
                     start_epoch = restored["epoch"]
                     start_epoch_step = restored["epoch_step"] + 1
+
+        resolved_attempt_id = allocate_attempt_id(out, explicit_attempt_id=attempt_id)
+        with open(out / "attempts.jsonl", "a", encoding="utf-8") as af:
+            af.write(
+                json.dumps(
+                    {
+                        "attempt_id": resolved_attempt_id,
+                        "resumed_from": resumed_from,
+                        "start_epoch": start_epoch,
+                        "start_epoch_step": start_epoch_step,
+                        "start_global_step": global_step,
+                        "best_val_loss": best_val,
+                        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    }
+                )
+                + "\n"
+            )
 
         val_loss = float("inf")
         consecutive_nonfinite = 0
@@ -1459,6 +1568,7 @@ def train_loop(
 
                 step_record = {
                     **comp,
+                    "attempt_id": resolved_attempt_id,
                     "epoch": epoch,
                     "epoch_step": ep_step,
                     "global_step": global_step,
@@ -1561,6 +1671,7 @@ def train_loop(
             mean_dt = float(np.mean(update_times)) if update_times else float("nan")
             med_dt = float(np.median(update_times)) if update_times else float("nan")
             summary = {
+                "attempt_id": resolved_attempt_id,
                 "epoch": epoch,
                 "global_step": global_step,
                 "phase": phase.name,
@@ -1573,81 +1684,30 @@ def train_loop(
                 "lpips_label": lpips_label,
             }
             print(
-                f"[ep {epoch}] phase={phase.name} train={mean_train:.4f} val={val_loss:.4f} "
+                f"[{resolved_attempt_id} ep {epoch}] phase={phase.name} train={mean_train:.4f} val={val_loss:.4f} "
                 f"lr={summary['lr']:.2e} dt={mean_dt:.3f}s/upd",
                 flush=True,
             )
             with open(out / "metrics.jsonl", "a", encoding="utf-8") as mf:
                 mf.write(json.dumps(summary) + "\n")
 
-            if parameters_are_finite(codec):
-                save_checkpoint(
-                    ckpt_dir / "last_valid.pth",
-                    codec,
-                    optimizer,
-                    scheduler,
-                    epoch=epoch,
-                    epoch_step=train_cfg.iters - 1,
-                    global_step=global_step,
-                    best_val_loss=best_val,
-                    pos_mean=pos_mean,
-                    pos_std=pos_std,
-                    train_cfg=train_cfg,
-                    completed_epoch=True,
-                    step_rng=step_rng,
-                    frame_sampler=frame_sampler,
-                )
-                save_checkpoint(
-                    ckpt_dir / "latest.pth",
-                    codec,
-                    optimizer,
-                    scheduler,
-                    epoch=epoch,
-                    epoch_step=train_cfg.iters - 1,
-                    global_step=global_step,
-                    best_val_loss=best_val,
-                    pos_mean=pos_mean,
-                    pos_std=pos_std,
-                    train_cfg=train_cfg,
-                    completed_epoch=True,
-                    step_rng=step_rng,
-                    frame_sampler=frame_sampler,
-                )
-                if val_loss < best_val:
-                    best_val = val_loss
-                    save_checkpoint(
-                        ckpt_dir / "best.pth",
-                        codec,
-                        optimizer,
-                        scheduler,
-                        epoch=epoch,
-                        epoch_step=train_cfg.iters - 1,
-                        global_step=global_step,
-                        best_val_loss=best_val,
-                        pos_mean=pos_mean,
-                        pos_std=pos_std,
-                        train_cfg=train_cfg,
-                        completed_epoch=True,
-                        step_rng=step_rng,
-                        frame_sampler=frame_sampler,
-                    )
-                if (epoch + 1) % train_cfg.save_interval == 0:
-                    save_checkpoint(
-                        ckpt_dir / f"model_{epoch}.pth",
-                        codec,
-                        optimizer,
-                        scheduler,
-                        epoch=epoch,
-                        epoch_step=train_cfg.iters - 1,
-                        global_step=global_step,
-                        best_val_loss=best_val,
-                        pos_mean=pos_mean,
-                        pos_std=pos_std,
-                        train_cfg=train_cfg,
-                        completed_epoch=True,
-                        step_rng=step_rng,
-                        frame_sampler=frame_sampler,
-                    )
+            best_val, _ = save_epoch_checkpoints(
+                ckpt_dir,
+                codec,
+                optimizer,
+                scheduler,
+                epoch=epoch,
+                epoch_step=train_cfg.iters - 1,
+                global_step=global_step,
+                val_loss=val_loss,
+                best_val_loss=best_val,
+                save_interval=train_cfg.save_interval,
+                pos_mean=pos_mean,
+                pos_std=pos_std,
+                train_cfg=train_cfg,
+                step_rng=step_rng,
+                frame_sampler=frame_sampler,
+            )
 
     return ckpt_dir / "last_valid.pth"
 
@@ -1685,6 +1745,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--color-aug", action="store_true")
     p.add_argument("--norm-params", default=None)
     p.add_argument("--resume", default=None)
+    p.add_argument("--attempt-id", default=None, help="Optional attempt label recorded in curve.tsv/updates.jsonl (auto-incremented if omitted).")
     p.add_argument("--vgg-weights", default=None)
     p.add_argument("--device", default="cuda")
     p.add_argument("--seed", type=int, default=1701)
@@ -1776,6 +1837,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         resume_path=args.resume,
         vgg_weights_path=args.vgg_weights,
         train_frames_tsv=args.train_frames_tsv,
+        attempt_id=args.attempt_id,
     )
     return 0
 

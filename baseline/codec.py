@@ -399,10 +399,11 @@ class ObjectCodec(nn.Module):
         if seed_indices is not None:
             seeds = seed_indices.to(device=z.device, dtype=torch.long)
         else:
+            # Uncapped by default at inference, matching WorldModel.decode (m3).
             seeds = self.select_object_seeds(
                 occ_finest,
                 threshold=occ_threshold,
-                max_seeds=self.cfg.max_seeds if max_seeds is None else max_seeds,
+                max_seeds=max_seeds,
             )
         occ_xyz = self.seed_centers_m(seeds)
         if seeds.shape[0] == 0:

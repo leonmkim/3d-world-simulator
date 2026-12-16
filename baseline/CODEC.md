@@ -28,7 +28,7 @@ unpublished paper Table 3 widths or two-stage refinement head.
 | Deform360 finest cell edges `(X, Y, Z)` | N/A | `4.02 x 4.10 x 2.97` mm (`128^3`) | Two-level (`64^3`): `8.05 x 8.20 x 5.94` mm; Three-level (`128^3`): `4.02 x 4.10 x 2.97` mm |
 | Gaussian head | `BigHeadRoundShim(64, K=16, hidden=1024, shape="aniso")` | Hidden `64`, 2 refinement stages, degree-1 spherical harmonics | `BigHeadRoundShim(64, K=16, hidden=1024, shape="aniso")`, direct RGB only (`sh1=False`), single refinement |
 | Feature hook for Gaussian head | `decoder.up_finest` hook (pre-`final_z_mix`, `train_vae.py:377`) | Unspecified | `decoder.up_finest` hook (pre-`final_z_mix`, matching `train_vae.py:377` and `world_model.py:102`) |
-| Precision | Full precision (`float32`) for autoencoder & head | Unspecified | Full precision (`float32`) for autoencoder & head (no autocast) |
+| Precision | Full precision (`float32`) for autoencoder & head; released `lpips_masked_loss` runs VGG under `bfloat16` autocast on CUDA (`PERCEP_AUTOCAST=True`) | Unspecified | Full precision (`float32`) for autoencoder & head (no autocast); calls released `lpips_masked_loss` unchanged (VGG autocast to `bfloat16` on CUDA, scalar cast back to `float32`) |
 
 ### Important upstream notes
 
@@ -102,14 +102,19 @@ helpers in `models/losses.py`, `models/seed_upsample.py`, and
      (`<= 50,000`) and half-sized consistency sample (`<= 25,000`) restricted to
      occupied bottleneck cells from `encoder._compute_bottleneck_occ_mask`, with
      whole-grid `F.mse_loss` fallback when the bottleneck mask is empty.
-3. **Head seeding and empty-head handling (Update 3, `scripts/train_vae.py:249-264`):**
+3. **Head seeding and empty-head handling (Update 3, `scripts/train_vae.py:249-264`, M1):**
    - During **training** (`train=True`), 50% of updates (`gt_seed_prob=0.5`,
-     seeded via `seed_choice_seed`) seed `BigHeadRoundShim` from ground-truth
-     finest occupancy (`occ_targets[-1] > 0.5`) and 50% from detached predicted
-     finest occupancy (`occ_logits[-1].detach() > 0.0`), capped at `100,000`
-     seeds (`DEFAULT_MAX_SEEDS`).
+     seeded via `seed_choice_seed`) take the **deduplicated union** of observed
+     ground-truth finest occupancy and detached predicted finest occupancy
+     (`(occ_logits[-1].detach() > 0.0) | (occ_targets[-1] > 0.5)`, matching the
+     union footprint of `models/class_seeds.py`), and 50% take detached
+     predicted finest occupancy only (`occ_logits[-1].detach() > 0.0`). Both
+     branches apply the released training cap of `100,000` seeds
+     (`DEFAULT_MAX_SEEDS`) after deduplication.
    - During **validation and inference** (`train=False`), seeds come strictly
-     from predicted `scene_occ > 0` only.
+     from predicted `scene_occ > 0` only, and inference (`decode_raw` /
+     `decode_object`) is **uncapped** by default (`max_seeds=None`), matching
+     `WorldModel.decode`.
    - When zero seeds are selected (`n_seeds == 0`, recorded as
      `empty_head=True`), the Gaussian head, local Chamfer, and rendering losses
      are skipped cleanly (`0.0`); in Phase B (frozen autoencoder), the step is
@@ -144,12 +149,16 @@ helpers in `models/losses.py`, `models/seed_upsample.py`, and
    - Rendering objective:
      `4.0 * (L_RGB + 0.5 * L_SSIM + 1.0 * L_LPIPS) + 2.0 * L_depth`
      where `L_RGB` is object-weighted masked L1, `L_SSIM = (1 - SSIM) / 2`,
-     `L_depth` uses `gt_minpool=1` and `min_alpha=0.05` on valid positive depth
+     `L_depth` applies `gt_minpool=1` over valid positive depth and re-masks
+     qualified exclusions after pooling (`pool_valid_depth`) so excluded depth
+     pixels remain strictly excluded before `render_depth_loss(..., min_alpha=0.05)`
      (decoded from 16-bit millimeter `images/depth_png` with `depth_unit_m=0.001`
      per Contract Update 1, or legacy `images/depth_m`), and `L_LPIPS` uses real
-     VGG16 perceptual similarity (distinct from the AlexNet benchmark metric).
-     We follow the executable depth weight `2.0` (`scripts/train_vae.py`) rather
-     than the paper's printed `1.0`.
+     VGG16 perceptual similarity through the released `lpips_masked_loss`
+     helper (which runs VGG in `bfloat16` autocast on CUDA via
+     `PERCEP_AUTOCAST=True` and returns a `float32` scalar, distinct from the
+     AlexNet benchmark metric). We follow the executable depth weight `2.0`
+     (`scripts/train_vae.py`) rather than the paper's printed `1.0`.
 
 ### Verified local VGG16 perceptual weights (Contract Update 4)
 
@@ -206,6 +215,14 @@ implicit downloads, AlexNet, or synthetic substitutes.
     trainer writes `training_frames.tsv` and `norm_frames.tsv` and logs
     `recording_id`, `frame_index`, `pass_index`, and `pass_pos` per update in
     `curve.tsv`.
+  - Every run allocates a monotonic `attempt_id` (`attempt_0001`, `attempt_0002`,
+    ... recorded in `attempts.jsonl`, `curve.tsv`, `updates.jsonl`, and
+    `metrics.jsonl`) so any replayed `global_step` after preemption between
+    periodic saves is unambiguously marked.
+  - At epoch end, `save_epoch_checkpoints` settles `val_loss < best_val_loss`
+    **before** writing `last_valid.pth`, `latest.pth`, `best.pth`, and
+    `model_<epoch>.pth` so resuming from `last_valid.pth` never loses the
+    updated `best_val_loss` or overwrites a better `best.pth`.
   - Before every `optimizer.step()`, `check_step_finite` verifies finite loss,
     finite scalar components, finite parameter gradients, and finite clipped
     gradient norm. Non-finite steps never step the optimizer, never overwrite

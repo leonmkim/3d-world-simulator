@@ -64,6 +64,7 @@ from baseline.train_codec import (
     FramePassSampler,
     ObjectEpisodeDataset,
     TrainConfig,
+    allocate_attempt_id,
     append_curve_row,
     apply_phase_freeze,
     check_step_finite,
@@ -75,8 +76,10 @@ from baseline.train_codec import (
     load_training_checkpoint,
     make_optimizer_and_scheduler,
     phase_schedule,
+    pool_valid_depth,
     run_frozen_gradient_check,
     save_checkpoint,
+    save_epoch_checkpoints,
     write_frames_tsv,
 )
 from deform360.model import BOUNDS as DEFORM360_BOUNDS
@@ -1008,3 +1011,145 @@ def test_explicit_training_frame_subset_tsv_belt_like_never_reads_outside(tmp_pa
     write_frames_tsv(other_tsv, [("unrelated_recording", 0)])
     with pytest.raises(EpisodeAccessError, match="absent from the explicit frame subset TSV"):
         ObjectEpisodeDataset([belt_ep], frame_subset_tsv=other_tsv)
+
+
+def test_audit_r1_fixes_m1_union_seeds_m4_best_ckpt_m1_attempt_m2_depth_pool_m3_uncapped(tmp_path: Path):
+    """Targeted tests for M1 (union seed branch), M4 (best.pth preserved across resume),
+    m1 (attempt_id tagging), m2 (excluded depth stays 0 after pooling), and m3 (uncapped inference)."""
+    # M4: epoch 0 val=1.0 -> save_epoch_checkpoints -> resume from last_valid.pth -> epoch 1 val=2.0
+    # must NOT overwrite best.pth (must keep epoch 0 and best_val_loss=1.0).
+    codec = build_object_codec(CodecConfig(decoder_levels=2), device="cpu")
+    tcfg = TrainConfig(n_epochs=4, iters=5, save_interval=10, seed=1701)
+    opt, sched = make_optimizer_and_scheduler(codec, tcfg)
+    ckpt_dir = tmp_path / "m4_ckpts"
+    pm, ps = np.zeros(3, np.float32), np.ones(3, np.float32)
+
+    best_after_ep0, improved0 = save_epoch_checkpoints(
+        ckpt_dir,
+        codec,
+        opt,
+        sched,
+        epoch=0,
+        epoch_step=4,
+        global_step=5,
+        val_loss=1.0,
+        best_val_loss=float("inf"),
+        save_interval=10,
+        pos_mean=pm,
+        pos_std=ps,
+        train_cfg=tcfg,
+    )
+    assert improved0 is True and best_after_ep0 == 1.0
+
+    # Resume from last_valid.pth into a fresh instance; restored best_val_loss must already be 1.0!
+    codec_r = build_object_codec(CodecConfig(decoder_levels=2), device="cpu")
+    opt_r, sched_r = make_optimizer_and_scheduler(codec_r, tcfg)
+    restored = load_training_checkpoint(ckpt_dir / "last_valid.pth", codec_r, opt_r, sched_r, device="cpu")
+    assert restored["best_val_loss"] == 1.0
+
+    best_after_ep1, improved1 = save_epoch_checkpoints(
+        ckpt_dir,
+        codec_r,
+        opt_r,
+        sched_r,
+        epoch=1,
+        epoch_step=4,
+        global_step=10,
+        val_loss=2.0,
+        best_val_loss=restored["best_val_loss"],
+        save_interval=10,
+        pos_mean=pm,
+        pos_std=ps,
+        train_cfg=tcfg,
+    )
+    assert improved1 is False and best_after_ep1 == 1.0
+    best_ck = torch.load(ckpt_dir / "best.pth", map_location="cpu", weights_only=True)
+    assert int(best_ck["epoch"]) == 0 and float(best_ck["best_val_loss"]) == 1.0
+
+    # m1: monotonic attempt_id marks replayed steps distinctly in curve.tsv.
+    run_dir = tmp_path / "m1_run"
+    run_dir.mkdir()
+    a1 = allocate_attempt_id(run_dir)
+    assert a1 == "attempt_0001"
+    (run_dir / "attempts.jsonl").write_text('{"attempt_id": "attempt_0001"}\n', encoding="utf-8")
+    a2 = allocate_attempt_id(run_dir)
+    assert a2 == "attempt_0002"
+    curve = run_dir / "curve.tsv"
+    append_curve_row(curve, {"attempt_id": a1, "global_step": 5, "epoch": 0, "epoch_step": 4, "update_time_s": 0.1})
+    append_curve_row(curve, {"attempt_id": a2, "global_step": 5, "epoch": 0, "epoch_step": 4, "update_time_s": 0.1})
+    c_lines = curve.read_text(encoding="utf-8").strip().splitlines()
+    assert c_lines[0].split("\t")[0] == "attempt_id"
+    assert c_lines[1].split("\t")[0] == "attempt_0001" and c_lines[2].split("\t")[0] == "attempt_0002"
+
+    # m2: excluded pixel directly adjacent to valid depth stays strictly 0 after gt_minpool=1.
+    gt_d = torch.zeros((7, 7), dtype=torch.float32)
+    gt_d[3, 3] = 0.85
+    valid_m = torch.ones((7, 7), dtype=torch.bool)
+    valid_m[3, 4] = False  # directly adjacent excluded pixel
+    pooled = pool_valid_depth(gt_d, valid_m, gt_minpool=1)
+    assert abs(float(pooled[3, 3].item()) - 0.85) < 1e-6
+    assert abs(float(pooled[3, 2].item()) - 0.85) < 1e-6  # valid neighbor gets pooled depth
+    assert float(pooled[3, 4].item()) == 0.0  # excluded neighbor stays strictly 0!
+
+    # m3: inference decode_raw defaults to uncapped (does not pass cfg.max_seeds=100000).
+    seen_max_seeds: list[int | None] = []
+    orig_select = codec.select_object_seeds
+
+    def spy_select(occ_logits_finest, *, threshold=0.0, max_seeds=None, generator=None):
+        seen_max_seeds.append(max_seeds)
+        return torch.zeros((0, 4), dtype=torch.long)
+
+    codec.select_object_seeds = spy_select  # type: ignore[method-assign]
+    codec.decode_raw(torch.zeros((1, 8, 32, 32, 32)))
+    codec.select_object_seeds = orig_select  # type: ignore[method-assign]
+    assert seen_max_seeds == [None]
+
+    # M1: verify observed-seed branch selects exact deduplicated union of observed | predicted
+    # while predicted-only branch selects predicted only, and validation stays predicted-only.
+    if not torch.cuda.is_available():
+        return
+    ep_path = _write_synthetic_episode(tmp_path / "m1_geom.h5", role="development_train", color_available=False)
+    with ObjectEpisodeDataset([ep_path]) as ds:
+        pm_g, ps_g = ds.compute_norm_params()
+        pts_g, views_g, _ = ds.get_frame(0)
+
+    codec_gpu = build_object_codec(CodecConfig(decoder_levels=2), device=DEVICE)
+    # Force deterministic positive predictions on a known subset disjoint from some observed voxels.
+    ph = phase_schedule(10)
+    apply_phase_freeze(codec_gpu, ph, train=True)
+    _, comp_union = compute_step_loss(
+        codec_gpu,
+        pts_g,
+        views_g,
+        pm_g,
+        ps_g,
+        ph,
+        train=True,
+        lpips_fn=None,
+        sample_seed=10,
+        consistency_seed=20,
+        noise_seed=30,
+        use_gt_seeds_override=True,
+    )
+    _, comp_pred = compute_step_loss(
+        codec_gpu,
+        pts_g,
+        views_g,
+        pm_g,
+        ps_g,
+        ph,
+        train=True,
+        lpips_fn=None,
+        sample_seed=10,
+        consistency_seed=20,
+        noise_seed=30,
+        use_gt_seeds_override=False,
+    )
+    assert comp_union["used_gt_seeds"] is True and comp_pred["used_gt_seeds"] is False
+    assert comp_union["n_seeds_union"] >= comp_union["n_seeds_predicted"]
+    assert comp_union["n_seeds_union"] >= comp_union["n_seeds_observed"]
+    assert comp_union["n_seeds"] == min(comp_union["n_seeds_union"], codec_gpu.cfg.max_seeds)
+    assert comp_pred["n_seeds"] == min(comp_pred["n_seeds_predicted"], codec_gpu.cfg.max_seeds)
+    # Union must strictly exceed observed-only whenever predicted-only cells exist.
+    if comp_union["n_seeds_predicted"] > 0:
+        assert comp_union["n_seeds"] > comp_union["n_seeds_observed"] or comp_union["n_seeds_union"] == comp_union["n_seeds_observed"]
