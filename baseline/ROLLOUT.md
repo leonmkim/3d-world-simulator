@@ -4,7 +4,25 @@ This directory connects the released Deform360 dynamics model (`deform360/model.
 `deform360/data.py`, `deform360/prepare.py`, and `deform360/train.py`) to object-only
 latents and prescribed gripper trajectories without modifying any upstream file.
 
-## 1. Gripper Conventions and Action Vector
+## 1. One-Line Sprint Commands (Deform360)
+
+All commands run with the site's read-only isolated Python 3.10 interpreter (`PY310`) and
+`PYTHONPATH="$FORK"`:
+
+- **Build dynamics segments (released erosion order, default):**
+  ```bash
+  PYTHONPATH="$FORK" "$PY310" -B -m baseline.segments --latents "$LATENTS_DIR" --out "$SEGMENTS_DIR" --batch-size 8
+  ```
+- **Train dynamics (unmodified released Deform360 trainer):**
+  ```bash
+  PYTHONPATH="$FORK" "$PY310" -B -m deform360.train --latent-dir "$TRAIN_SEGMENTS" --val-latent-dir "$VAL_SEGMENTS" --out-dir "$DYN_RUN_DIR" --seed 0
+  ```
+- **Run open-loop rollout (restricted checkpoint load, explicit exclusive stop frame):**
+  ```bash
+  PYTHONPATH="$FORK" "$PY310" -B -m baseline.rollout --checkpoint "$DYN_RUN_DIR/checkpoints/model_239.pth" --seed-latents "$SEED_LATENTS_H5" --seed-episode "$SEED_EPISODE_H5" --stop-frame "$END_FRAME" --seed 0 --bf16 --out-latents "$OUT_LATENTS_H5" --out-trace "$OUT_TRACE_TSV"
+  ```
+
+## 2. Gripper Conventions and Action Vector
 
 Every segment file stores 22-column float32 actions (`action` `[T, 22]`). At training and
 inference time, `deform360.data.with_stride` appends the frame stride as column 22 to form
@@ -27,123 +45,119 @@ Two source gripper conventions are supported by `baseline/segments.py`:
    produces contact `(0, 0, 0.17)` meters.
 2. **`lab_pad`** (In-lab robot recordings, Panda then UR10): Row 0 already holds the
    calibrated opposing pad center midpoint in meters, rows 1 to 3 hold the calibrated tool
-   rotation, and row 4 column 0 holds the non-negative opening in meters (negative nominal
-   Robotiq kinematic gaps are clamped to zero upstream). `lab_pad_actions` applies
-   `model_T_world` once to position and rotation, and never applies the Deform360 Y-up
-   rotation or the 17 cm fingertip offset.
+   rotation, and row 4 column 0 holds the non-negative opening in meters. `lab_pad_actions`
+   applies `model_T_world` once to position and rotation, and never applies the Deform360
+   Y-up rotation or the 17 cm fingertip offset.
 
-For lab workspaces, `baseline/rollout.py:bind_workspace` binds `SpatialCoarse.lo` and
-`SpatialCoarse.vs` to `(workspace_max_m - workspace_min_m) / 32` after loading model
-weights so spatial contact heatmaps (`SIGMA = 1.5` voxels) and gripper loss boxes match the
-encoder grid.
-
-## 2. Closed-Gripper Segmentation and Exceptions
+## 3. Closed-Gripper Segmentation (Contract Update 2)
 
 Training segments use `deform360.prepare.opening_levels` and `closed_frames` (`MIN_GAP = 0.015` m,
 closed threshold `lo + 0.15 * (hi - lo)`, `EDGE_FRAMES = 3` -> 7-frame binary erosion with
-zero border, `MIN_FRAMES = 30`).
+zero border, `MIN_FRAMES = 30`). Opening levels are always estimated on the complete
+prescribed robot stream `full_gripper`.
 
-- **Single full-timeline erosion.** Unlike upstream `deform360/prepare.py`, which erodes
-  `closed[raw]` after slicing, `baseline/segments.py:select_closed_segments` computes
-  `closed_frames` and erodes **once** on the complete prescribed gripper timeline `[0, L)`,
-  then intersects with admitted indices `raw_frame`, splits at every index or raw-frame gap,
-  and keeps runs of length `>= 30`. Missing full prescribed grippers raise an error for
-  `deform360_raw` so a clipped prefix cannot be eroded a second time.
-- **Strict counts vs named evaluation exceptions.** Across the 25 Deform360 evaluation
-  prefixes, the strict rule yields qualifying runs on 23 cases totaling **2,067 states**
-  (including `c20-05`, whose 31-state run survives full-timeline erosion instead of dropping
-  to 28 under slice erosion). Both strict and effective counts are recorded in
-  `summary.json`. Two named exceptions yield **2,128 available dynamics states**:
-  - `c20-20` (`060-bread-cloth/episode_9`): keeps the full 26-state eroded run `[263, 289)`
-    (`c20-20_short_eroded_run`), supplying 16 eleven-state starts.
-  - `c20-07` (`061-cup/episode_3`): the whole-recording opening gap is 14.317 mm (< 15 mm),
-    so `opening_levels` returns `None`; keeps the 35 contiguous fitting states `[98, 133)`
-    (`c20-07_sub_min_gap_contiguous_fit`).
-- **Lab sustained grasps.** Lab robot fitting windows are sustained grasps without reliable
+- **Default order (`erosion_order="released"`, no episode exceptions):** Matches
+  `deform360/prepare.py` exactly: index `closed_full[raw_frame]`, erode once with 7 ones
+  and zero border, split on array and raw-index discontinuities, and retain runs of length
+  `>= 30`. Across the 25 Deform360 evaluation fitting prefixes, this yields **22 eligible
+  prefixes, 1,932 states, and 1,712 eleven-state starts** (`c20-05`, `c20-07`, and `c20-20`
+  yield 0 dynamics segments while all 2,344 fitting observations remain available for the
+  observation autoencoder). Across the 6 full `001-rope` development training recordings,
+  this yields **764 states and 674 starts**.
+- **Labelled option (`erosion_order="full_stream"`, off by default):** Erodes `closed_full`
+  once on the full timeline `[0, L)` before intersecting with `raw_frame` (no episode
+  exceptions). Across the 25 evaluation prefixes, this yields **23 eligible prefixes, 2,067
+  states, and 1,837 starts** (`c20-05` retains its 31-state run). For pre-clipped
+  development spans (such as the 40-state `001-rope/episode_3 [69, 109)` clip cut from the
+  accepted `[69, 244)` span), passing `erosion_order="full_stream"` preserves the pre-clip
+  selection without eroding a second time.
+- **Lab sustained grasps:** Lab robot fitting windows are sustained grasps without reliable
   open/closed clusters. `select_closed_segments` reports the strict two-level result first
   and, when the detector is undefined, keeps contiguous finite runs of length `>= 30`
   (`lab_sustained_grasp_fallback`).
-- **Role isolation.** `write_segments_from_latents`, `compute_action_norm_from_segments`,
-  and `verify_segment_batches` inspect every file's `role` attribute before reading array
-  datasets and reject `development_reference` and any non-training role.
+- **Role isolation:** `write_segments_from_latents`, `compute_action_norm_from_segments`,
+  `verify_segment_batches`, and `SeededSegmentDataset` inspect every file's `role` attribute
+  before reading arrays and reject `development_reference` and any non-training role.
 
-## 3. Action Normalization, Sampler Behavior, and Complete Batches
+## 4. Action Normalization, Seeded Wrapper, Noise Logging, and Curves (Contract Update 6)
 
-- **Action normalization.** `compute_action_norm_from_segments` delegates to
+- **Action normalization:** `compute_action_norm_from_segments` delegates to
   `SegmentDataset.compute_action_norm_params()` on the training population only: near-constant
   dimensions with standard deviation `< 0.02` keep standard deviation `1.0`, and the stride
-  column uses mean `0.0` and standard deviation `1.0`. Validation and inference use frozen
-  training statistics.
-- **Upstream sampler limitation (`default_rng(None)`).** In `deform360/data.py`,
-  `SegmentDataset.__getitem__` creates `np.random.default_rng(None)` when `train=True`
-  (ignoring `torch.manual_seed` and `np.random.seed` for stride, start, reference, and
-  encoding-variant draws). Validation (`train=False`) uses deterministic `default_rng(1200 + i)`,
-  stride 1, encoding variant 0, and reference `ref <= s + 4` (never later than the last
-  history frame). Because upstream files stay unmodified, training runs cannot achieve
-  bit-identical data order from `--seed` alone.
-- **Complete-batch check.** `deform360/train.py` uses `DataLoader(..., drop_last=True)` for
-  both training and validation. If a split has fewer than `batch_size` eleven-state starts
-  (default `batch_size = 8`, `seq_len = 11`), `val_loader` produces zero batches and logs a
-  spurious `0.0` loss. `verify_segment_batches` fails closed unless both train and validation
-  populations form at least one complete batch.
+  column uses mean `0.0` and standard deviation `1.0`.
+- **Seeded window sampler (`SeededSegmentDataset`):** Upstream `deform360/data.py` uses
+  `np.random.default_rng(None)` when `train=True`. Without editing `deform360/data.py`,
+  `baseline/segments.py:SeededSegmentDataset` wraps `SegmentDataset`, seeds training draws
+  deterministically from `(seed, epoch, sample_index)` using the exact released formulas,
+  and logs every drawn window (`stride`, `start`, `ref`, `enc`) to TSV.
+- **History-noise recording and finiteness monitoring:** `HistoryNoiseRecorder` draws and
+  logs training history-noise schedules (`U(0, 0.04)`) from a dedicated seeded
+  `torch.Generator` or logs constant inference labels (`0.02`) to TSV.
+  `check_finite_loss_and_grads` verifies finite loss and parameter gradients before an
+  optimizer step.
+- **Trainer curve parsing:** `parse_trainer_log` and `write_training_curve_tsv` parse
+  `deform360/train.py` stdout (`[ep ...] ar ... train ... val ... lr ...`) into a curve TSV,
+  preserving non-finite flags when a run diverges.
+- **Complete-batch check:** `deform360/train.py` uses `DataLoader(..., drop_last=True)`.
+  `verify_segment_batches` fails closed unless both train and validation populations form at
+  least one complete batch (`len(ds) >= batch_size`).
+- **Generator reset before step `s+5`:** `run_open_loop_rollout` and
+  `run_true_history_rollout` reset a dedicated generator to `run_seed` inside an isolated
+  `torch.random.fork_rng` scope immediately before the first predicted step (`s+5` for
+  five-frame seeds, `s+1` for one-frame starts) across every rollout condition.
 
-## 4. Open-Loop Rollout, Comparisons, and True-History Diagnostic
+## 5. Open-Loop Rollout, Exclusive Stop Frame, One-Frame Start, and True-History Diagnostic
 
-All rollouts use `SpatialCoarse` in `eval()` mode with frozen weights, frozen normalization
-statistics, clean history latents, `INFER_HIST_NOISE = 0.02` for all five history slots,
-noise label `1.0` for the target slot (via `deform360.train.step`), and unit stride `1`.
+All rollouts load checkpoints via `restricted_load_dynamics_checkpoint` (`weights_only=True`
+with an explicit NumPy array/scalar allowlist for `deform360/train.py`'s saved `action_mean`
+and `action_std`, never switching restricted loading off) and execute `SpatialCoarse` in
+`eval()` mode with clean history, noise label `0.02`, target label `1.0`, and unit stride.
 
-- **Normal open-loop rollout (`run_open_loop_rollout`, `control_rule="recorded"`):**
-  Accepts only a five-frame `forecast_seed` (`[s, s+1, s+2, s+3, s+4]`), prescribed controls
-  covering `[s, e)` with `e >= s + 6`, a frozen model, and frozen statistics. It has no
-  reference-file argument. The reference anchor stays fixed at state `s` (`z[s]` and
-  `action[s]`). Target `s+5` is predicted first; every predicted latent is fed back into the
-  five-frame history continuously through `e - 1` without restarting at split boundary `b` or
-  skipping open-gripper frames.
-- **Stationary-control comparison (`control_rule="stationary"`):** Uses the identical
-  five-frame observed history and history actions `s..s+4` and fixed anchor `s`, then holds
-  both gripper pose and opening at state `s+4` for every target `s+5..e-1`.
+- **Explicit exclusive stop frame (Contract Update 7):** `run_open_loop_rollout`,
+  `run_decoded_persistence`, and `run_true_history_rollout` accept an explicit exclusive
+  `stop_frame` (`--stop-frame` in CLI) and refuse any request at or beyond `stop_frame`
+  before executing dynamics or reading observations.
+- **Normal open-loop rollout (`start_rule="five_real_seed"`, `control_rule="recorded"`):**
+  Accepts only a five-frame `forecast_seed` (`[s..s+4]`), prescribed controls `[s, stop_frame)`,
+  a frozen model, and frozen statistics (no reference-file argument). Fixed anchor at `s`,
+  first target `s+5`, continuous open-loop feedback across split `b` and open grippers.
+- **Stationary-control comparison (`control_rule="stationary"`):** Identical observed history
+  and fixed anchor `s`, holding both pose and opening at the last observed seed frame (`s+4`
+  for five-frame seeds) for all predicted targets.
 - **Decoded persistence (`run_decoded_persistence`):** Marks `s..s+4` as `observed_history`
-  and repeats the decoded retained Gaussians of state `s+4` across all predicted endpoints
-  `[s+5, e)`.
-- **Flagged true-history diagnostic (`rollout.py --true-history`):** Restricted strictly to
+  and repeats the decoded retained Gaussians of state `s+4` across `[s+5, stop_frame)`.
+- **Labelled one-frame start (`start_rule="one_frame_repeat_5"`, inference-only):** Optional,
+  off by default, never used in training. Repeats the single real latent and action at frame
+  `s` five times into the five history slots with fixed anchor `s`, predicting `[s+1, stop_frame)`
+  under a distinct method label (`world_simulator_open_loop_one_frame_start`). Its prediction
+  array has 1 `observed_history` row (`s`) followed by `predicted` rows `[s+1, stop_frame)`.
+- **Flagged true-history diagnostic (`--true-history`):** Restricted strictly to
   `role == "development_reference"` with an empty `case_id` (refused before array reads on
-  evaluation files). Uses frozen training statistics and fixed anchor `s`. For target frame
-  `k >= s + 5`, feeds the five real latents and actions `[k-5, k-4, k-3, k-2, k-1]` and
-  target action `k`. Observation `t+1` is never read when predicting `t+1`; it first enters
-  history when predicting `t+2`. Every step records exact read frame indices in the action
-  trace.
+  evaluation files). For target `k >= s+5`, feeds real frames `[k-5..k-1]` and anchor `s`;
+  observation `t+1` is first read for target `t+2`.
 
-## 5. Final-Stage Checkpoint Selection
+## 6. Final-Stage Checkpoint Selection
 
-The released `deform360/train.py` uses five autoregressive feedback stages
-(`ar_schedule = [1, 2, 3, 4, 5]`, `ar_schedule_epochs = [20, 40, 60, 80, 240]`). Because
-`best.pth` compares validation losses across changing horizons (`1 + max_ar` from 2 to 6)
-and `latest.pth` is a rolling file, neither establishes the best final-stage model. The
-release provides no Deform360 checkpoint selection script.
+`select_final_stage_checkpoint` excludes `best.pth`, `latest.pth`, early stages
+(`epoch < ar_schedule_epochs[-2]`), mismatched horizons (`eval_horizon != 1 + ar_schedule[-1]`),
+empty validation batches, non-finite losses, and mismatched `val_population_id`, then selects
+minimum `val_loss` breaking ties by earliest `epoch`.
 
-`baseline/rollout.py:select_final_stage_checkpoint` implements our reproducible rule:
+## 7. Prediction Schema, Shared Status Vocabulary, and Counts (Contract Update 7)
 
-1. Exclude `best.pth`, `latest.pth`, and any checkpoint flagged as rolling or mixed.
-2. Require `epoch >= ar_schedule_epochs[-2]` (epoch `>= 80` for default stages).
-3. Require fixed evaluation horizon `1 + ar_schedule[-1]` (6 predictions for default stages),
-   nonempty validation batches (`val_batches > 0`), finite validation loss, and identical
-   `val_population_id` across all eligible candidates.
-4. Select the minimum `val_loss`, breaking ties by earliest `epoch`.
+`baseline/prediction.py` writes and reads `wsim_prediction_v1` HDF5 files directly compatible
+with Task 2's shared parent reader (`belt_perception.world_simulator_baseline.formats.read_prediction`):
 
-## 6. Prediction File Filtering and Frame Conversion
-
-`baseline/prediction.py` writes and reads `wsim_prediction_v1` HDF5 files:
-
-- Before filtering, checks raw finiteness, strictly positive scales, nonzero quaternion
-  norms, opacity in `[0, 1]`, and direct RGB in `[0, 1]`. Failures are recorded explicitly
-  with zero retained Gaussians and their prefilter `raw_count`.
-- Applies the common `WorldModel.decode` inference filter **once**: retains Gaussians with
-  `scale.max() <= 0.02` meters and `opacity > 0.003`. An empty retained set is recorded as
-  `empty_retained`. Passing `already_filtered=True` raises an error to prevent double
-  filtering.
-- Stores direct `[0, 1]` colors without a second conversion (`signed_rgb=False` by default).
-- Maps retained centers, unit scalar-first quaternions ($R^\mathsf{T} R_{\text{Gaussian}}$),
-  optional degree-1 spherical harmonics ($P R^\mathsf{T} P^\mathsf{T} c_m$ matching
-  `gsplat`'s `[-y, +z, -x]` basis), and optional occupied-cell centers from model coordinates
-  back to native recording coordinates using `inv(model_T_world)`.
+- **Status vocabulary:** `observed_history` for observed seed rows, `predicted` for valid
+  predicted targets, and `failed:<reason>` for explicit failures (never bare `valid`).
+- **One decoded set and separate count logging:** Checks raw finiteness, positive scales,
+  nonzero quaternion norms, opacity in `[0, 1]`, and direct RGB in `[0, 1]` before filtering.
+  Applies `WorldModel.decode`'s filter once (`scale.max() <= 0.02` m and `opacity > 0.003`),
+  retaining that single decoded set for distance, silhouette, and rendering, and logs
+  `frames/raw_count`, `frames/kept_count` (retained), and `frames/active_count`
+  (`opacity >= 1/255`) separately.
+- **Rigid frame conversion:** Maps centers, unit scalar-first quaternions
+  ($R^\mathsf{T} R_{\text{Gaussian}}$), optional degree-1 spherical harmonics
+  ($P R^\mathsf{T} P^\mathsf{T} c_m$), and optional occupied-cell centers from model
+  coordinates to native recording coordinates via `inv(model_T_world)` while storing direct
+  `[0, 1]` colors without a second conversion.

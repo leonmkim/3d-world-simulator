@@ -1,9 +1,23 @@
-"""Object-only dynamics segment selection and action conversion.
+"""Object-only dynamics segment selection, action conversion, and seeded dataset wrapper.
 
 Builds exact ``deform360.data.SegmentDataset`` HDF5 files from Task 8 latent files
 and full prescribed gripper trajectories, reusing ``deform360.prepare`` for
 Deform360 recordings and applying the Section 4.8 ``lab_pad`` descriptor for lab
 robot sessions.
+
+Contract Update 2:
+  The default closed-gripper erosion order (``erosion_order="released"``) estimates
+  opening levels on the complete prescribed robot stream, indexes the closed mask by
+  the admitted aligned raw indices, erodes once with 7 ones and zero borders, splits
+  on index and raw-index discontinuities, and keeps runs of length >= 30 with no
+  episode exceptions (22 eligible Deform360 evaluation prefixes, 1,932 states, 1,712
+  starts). ``erosion_order="full_stream"`` (erode the complete stream first, then
+  intersect with admitted indices: 23 prefixes, 2,067 states) is retained as a
+  labelled option (off by default) and for preserving pre-clipped development spans.
+
+Contract Update 6:
+  ``SeededSegmentDataset`` wraps ``deform360.data.SegmentDataset`` without modifying
+  any released file to provide deterministic seeded window sampling and draw logging.
 """
 
 from __future__ import annotations
@@ -17,6 +31,8 @@ from typing import Iterable, Sequence
 import h5py
 import numpy as np
 from scipy.ndimage import binary_erosion
+import torch
+from torch.utils.data import Dataset
 
 from deform360.data import MAX_STRIDE, SegmentDataset, with_stride
 from deform360.prepare import (
@@ -34,6 +50,10 @@ from deform360.prepare import (
 POSE_KIND_DEFORM360 = "deform360_raw"
 POSE_KIND_LAB = "lab_pad"
 VALID_POSE_KINDS = frozenset({POSE_KIND_DEFORM360, POSE_KIND_LAB})
+
+EROSION_ORDER_RELEASED = "released"
+EROSION_ORDER_FULL_STREAM = "full_stream"
+VALID_EROSION_ORDERS = frozenset({EROSION_ORDER_RELEASED, EROSION_ORDER_FULL_STREAM})
 
 TRAINING_ROLES = frozenset({"development_train", "evaluation_fit"})
 FORBIDDEN_TRAINING_ROLES = frozenset(
@@ -55,9 +75,10 @@ class SegmentSpan:
 
 @dataclass(frozen=True)
 class SegmentationResult:
-    """Strict and effective closed-gripper segmentation summary for one episode."""
+    """Closed-gripper segmentation summary for one episode."""
 
     pose_kind: str
+    erosion_order: str
     case_id: str | None
     opening_detector_defined: bool
     strict_segments: tuple[SegmentSpan, ...]
@@ -67,6 +88,22 @@ class SegmentationResult:
     strict_starts: int
     effective_starts: int
     exception_applied: str | None
+
+
+@dataclass(frozen=True)
+class WindowDrawRecord:
+    """Logged random window selection draw from ``SeededSegmentDataset``."""
+
+    sample_index: int
+    epoch: int
+    file_index: int
+    base_start: int
+    stride: int
+    start: int
+    ref: int
+    enc: int
+    seq_len: int
+    train: bool
 
 
 def _decode_attr(value) -> str:
@@ -214,25 +251,34 @@ def select_closed_segments(
     full_gripper: np.ndarray | None = None,
     admitted_gripper: np.ndarray | None = None,
     case_id: str | None = None,
-    allow_named_exceptions: bool = True,
+    erosion_order: str = EROSION_ORDER_RELEASED,
+    allow_lab_sustained_grasp: bool = True,
     min_frames: int = MIN_FRAMES,
     edge_frames: int = EDGE_FRAMES,
     seq_len: int = DEFAULT_SEQ_LEN,
 ) -> SegmentationResult:
-    """Select closed-gripper training runs using single full-timeline erosion.
+    """Select closed-gripper training runs under Contract Update 2.
 
-    For ``deform360_raw``, ``full_gripper`` spanning aligned index ``0..L-1`` is mandatory so
-    erosion runs once on the full prescribed gripper timeline before intersecting with
-    ``raw_frame`` (preventing double/clipped erosion). Named exceptions apply only to
-    ``c20-20`` (26-state eroded run) and ``c20-07`` (35-state contiguous fitting run where
-    opening gap is 14.317 mm < 15 mm).
+    For ``deform360_raw``, ``full_gripper`` covering aligned indices ``0..L-1`` is required
+    so opening levels are always estimated on the complete prescribed robot stream:
+    - ``erosion_order="released"`` (default): index ``closed[raw_frame]``, erode once with
+      7 ones and zero border, split on index and raw-frame discontinuities, keep runs >= 30.
+      No episode exceptions (22 evaluation prefixes, 1,932 states, 1,712 starts).
+    - ``erosion_order="full_stream"`` (labelled option, off by default): erode ``closed``
+      once on the full stream first, then index ``[raw_frame]``, split, and keep runs >= 30
+      (23 evaluation prefixes, 2,067 states, 1,837 starts). Also used to preserve a
+      pre-clipped development span without eroding it a second time.
 
     For ``lab_pad``, reports the strict two-level detector result first; when ``closed_frames``
-    is undefined on sustained grasps and ``allow_named_exceptions`` is True, keeps contiguous
-    finite runs of length ``>= min_frames``.
+    is undefined on sustained grasps and ``allow_lab_sustained_grasp`` is True, keeps
+    contiguous finite runs of length ``>= min_frames``.
     """
     if pose_kind not in VALID_POSE_KINDS:
         raise ValueError(f"Unsupported pose_kind {pose_kind!r}.")
+    if erosion_order not in VALID_EROSION_ORDERS:
+        raise ValueError(
+            f"Unsupported erosion_order {erosion_order!r}; expected one of {sorted(VALID_EROSION_ORDERS)}."
+        )
 
     raw = np.asarray(raw_frame, dtype=np.int64)
     if raw.ndim != 1 or len(raw) == 0:
@@ -247,7 +293,7 @@ def select_closed_segments(
         if full_gripper is None:
             raise ValueError(
                 "full_gripper covering the complete prescribed Deform360 action timeline is required "
-                "for deform360_raw segmentation to avoid clipped or double erosion."
+                "for deform360_raw segmentation."
             )
         full_g = normalize_gripper_array(full_gripper)
         if int(raw[0]) < 0 or int(raw[-1]) >= len(full_g):
@@ -257,26 +303,16 @@ def select_closed_segments(
         closed = closed_frames(full_g)
         detector_defined = closed is not None
         if closed is not None:
-            eroded_full = binary_erosion(closed, structure=kernel, border_value=0)
-            all_eroded_spans = _split_contiguous_spans(eroded_full[raw], raw)
-            strict_spans = [s for s in all_eroded_spans if s.length >= min_frames]
+            if erosion_order == EROSION_ORDER_RELEASED:
+                valid_admitted = binary_erosion(closed[raw], structure=kernel, border_value=0)
+            else:
+                valid_admitted = binary_erosion(closed, structure=kernel, border_value=0)[raw]
+            strict_spans = [
+                s for s in _split_contiguous_spans(valid_admitted, raw) if s.length >= min_frames
+            ]
         else:
-            all_eroded_spans = []
             strict_spans = []
-
         effective_spans = list(strict_spans)
-        if allow_named_exceptions and not strict_spans:
-            if case_id == "c20-20" and closed is not None:
-                short_runs = [s for s in all_eroded_spans if s.length >= seq_len]
-                if short_runs:
-                    effective_spans = short_runs
-                    exception_applied = "c20-20_short_eroded_run"
-            elif case_id == "c20-07" and closed is None:
-                finite_mask = np.isfinite(full_g[raw]).all(axis=(1, 2, 3))
-                contiguous = [s for s in _split_contiguous_spans(finite_mask, raw) if s.length >= min_frames]
-                if contiguous:
-                    effective_spans = contiguous
-                    exception_applied = "c20-07_sub_min_gap_contiguous_fit"
     else:
         # lab_pad: sustained grasps often have no alternating open/closed levels.
         if full_gripper is not None:
@@ -285,9 +321,12 @@ def select_closed_segments(
                 closed_full = closed_frames(full_g)
                 detector_defined = closed_full is not None
                 if closed_full is not None:
-                    eroded_full = binary_erosion(closed_full, structure=kernel, border_value=0)
+                    if erosion_order == EROSION_ORDER_RELEASED:
+                        valid_admitted = binary_erosion(closed_full[raw], structure=kernel, border_value=0)
+                    else:
+                        valid_admitted = binary_erosion(closed_full, structure=kernel, border_value=0)[raw]
                     strict_spans = [
-                        s for s in _split_contiguous_spans(eroded_full[raw], raw) if s.length >= min_frames
+                        s for s in _split_contiguous_spans(valid_admitted, raw) if s.length >= min_frames
                     ]
                 else:
                     strict_spans = []
@@ -320,7 +359,7 @@ def select_closed_segments(
                 strict_spans = []
 
         effective_spans = list(strict_spans)
-        if allow_named_exceptions and not detector_defined and not strict_spans:
+        if allow_lab_sustained_grasp and not detector_defined and not strict_spans:
             finite_mask = np.isfinite(admitted_g).all(axis=(1, 2, 3)) & (admitted_g[:, :, 4, 0] >= 0.0).all(axis=1)
             fallback_runs = [s for s in _split_contiguous_spans(finite_mask, raw) if s.length >= min_frames]
             if fallback_runs:
@@ -331,6 +370,7 @@ def select_closed_segments(
     eff_t = tuple(effective_spans)
     return SegmentationResult(
         pose_kind=pose_kind,
+        erosion_order=erosion_order,
         case_id=case_id,
         opening_detector_defined=detector_defined,
         strict_segments=strict_t,
@@ -368,7 +408,8 @@ def write_segments_from_latents(
     *,
     raw_root: Path | str | None = None,
     episode_paths: dict[str, Path | str] | None = None,
-    allow_named_exceptions: bool = True,
+    erosion_order: str = EROSION_ORDER_RELEASED,
+    allow_lab_sustained_grasp: bool = True,
     min_frames: int = MIN_FRAMES,
     edge_frames: int = EDGE_FRAMES,
     seq_len: int = DEFAULT_SEQ_LEN,
@@ -377,8 +418,12 @@ def write_segments_from_latents(
 
     Checks every file's ``role`` attribute before reading any array datasets, refusing
     ``development_reference`` and any non-training role. Writes ``segment_XXXXX.h5`` files
-    and ``summary.json`` recording strict and effective segment/frame/start counts.
+    and ``summary.json`` recording segment/frame/start counts and ``erosion_order``.
     """
+    if erosion_order not in VALID_EROSION_ORDERS:
+        raise ValueError(
+            f"Unsupported erosion_order {erosion_order!r}; expected one of {sorted(VALID_EROSION_ORDERS)}."
+        )
     paths = [Path(p) for p in latent_paths]
     if not paths:
         raise ValueError("No latent HDF5 files supplied.")
@@ -434,7 +479,8 @@ def write_segments_from_latents(
                 full_gripper=full_gripper,
                 admitted_gripper=admitted_gripper,
                 case_id=case_id,
-                allow_named_exceptions=allow_named_exceptions,
+                erosion_order=erosion_order,
+                allow_lab_sustained_grasp=allow_lab_sustained_grasp,
                 min_frames=min_frames,
                 edge_frames=edge_frames,
                 seq_len=seq_len,
@@ -468,9 +514,10 @@ def write_segments_from_latents(
                     g.attrs["role"] = role
                     g.attrs["pose_kind"] = pose_kind
                     g.attrs["data_source"] = data_source
+                    g.attrs["erosion_order"] = erosion_order
                     if case_id is not None:
                         g.attrs["case_id"] = case_id
-                    g.attrs["segment_rule"] = seg_res.exception_applied or "strict"
+                    g.attrs["segment_rule"] = seg_res.exception_applied or erosion_order
                 written_files.append(seg_path.name)
                 seg_idx += 1
 
@@ -486,6 +533,7 @@ def write_segments_from_latents(
                     "case_id": case_id,
                     "role": role,
                     "pose_kind": pose_kind,
+                    "erosion_order": erosion_order,
                     "source": str(fp),
                     "opening_detector_defined": seg_res.opening_detector_defined,
                     "strict_segments": [asdict(s) for s in seg_res.strict_segments],
@@ -506,10 +554,11 @@ def write_segments_from_latents(
         "strict_segments": total_strict_segments,
         "strict_frames": total_strict_frames,
         "strict_starts": total_strict_starts,
+        "erosion_order": erosion_order,
         "seq_len": seq_len,
         "min_frames": min_frames,
         "edge_frames": edge_frames,
-        "allow_named_exceptions": allow_named_exceptions,
+        "allow_lab_sustained_grasp": allow_lab_sustained_grasp,
         "episodes": records,
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -530,6 +579,121 @@ def _verify_segment_directory_roles(segment_dir: Path | str, *, context: str) ->
                         f"Refused segment file {fp} with role {role!r} before reading arrays during {context}."
                     )
     return files
+
+
+class SeededSegmentDataset(Dataset):
+    """Deterministic seeded wrapper around ``deform360.data.SegmentDataset`` (Contract Update 6).
+
+    Preserves the exact sampling formulas of ``SegmentDataset.__getitem__`` without modifying
+    ``deform360/data.py``, replaces ``default_rng(None)`` during training with a deterministic
+    seed keyed by ``(seed, epoch, sample_index)``, and optionally records every drawn window.
+    """
+
+    def __init__(
+        self,
+        folder: Path | str,
+        seq_len: int,
+        action_mean: np.ndarray | None = None,
+        action_std: np.ndarray | None = None,
+        *,
+        train: bool = True,
+        seed: int = 0,
+        record_draws: bool = True,
+    ) -> None:
+        _verify_segment_directory_roles(folder, context="seeded segment dataset initialization")
+        self.inner = SegmentDataset(folder, seq_len, action_mean=action_mean, action_std=action_std, train=train)
+        self.seed = int(seed)
+        self.epoch = 0
+        self.record_draws = bool(record_draws)
+        self.draw_log: list[WindowDrawRecord] = []
+
+    @property
+    def files(self) -> list[Path]:
+        return self.inner.files
+
+    @property
+    def index(self) -> list[tuple[int, int]]:
+        return self.inner.index
+
+    @property
+    def seq_len(self) -> int:
+        return int(self.inner.seq_len)
+
+    @property
+    def train(self) -> bool:
+        return bool(self.inner.train)
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return len(self.inner)
+
+    def compute_action_norm_params(self) -> tuple[np.ndarray, np.ndarray]:
+        return self.inner.compute_action_norm_params()
+
+    def close(self) -> None:
+        for h in self.inner.handles.values():
+            h.close()
+        self.inner.handles.clear()
+
+    def _rng_for(self, i: int) -> np.random.Generator:
+        if not self.inner.train:
+            return np.random.default_rng(1200 + int(i))
+        ss = np.random.SeedSequence([self.seed, self.epoch, int(i)])
+        return np.random.default_rng(ss)
+
+    def __getitem__(self, i: int) -> dict[str, torch.Tensor]:
+        ei, base = self.inner.index[i]
+        if ei not in self.inner.handles:
+            self.inner.handles[ei] = h5py.File(self.inner.files[ei], "r")
+        f = self.inner.handles[ei]
+        T = len(f["z"])
+        rng = self._rng_for(i)
+        d = int(rng.integers(1, min(MAX_STRIDE, (T - 1) // (self.inner.seq_len - 1)) + 1)) if self.inner.train else 1
+        s = int(rng.integers(0, T - (self.inner.seq_len - 1) * d)) if self.inner.train else base
+        ix = s + np.arange(self.inner.seq_len) * d
+        ref = int(rng.integers(0, s + 4 * d + 1))
+        enc = int(rng.integers(f["z"].shape[1])) if self.inner.train else 0
+        raw = f["action"][:]
+        act, anchor_act = with_stride(raw[ix], d), with_stride(raw[[ref]], 1)
+        if self.inner.action_mean is not None:
+            act = (act - self.inner.action_mean) / self.inner.action_std
+            anchor_act = (anchor_act - self.inner.action_mean) / self.inner.action_std
+        if self.record_draws:
+            self.draw_log.append(
+                WindowDrawRecord(
+                    sample_index=int(i),
+                    epoch=self.epoch,
+                    file_index=int(ei),
+                    base_start=int(base),
+                    stride=d,
+                    start=s,
+                    ref=ref,
+                    enc=enc,
+                    seq_len=int(self.inner.seq_len),
+                    train=bool(self.inner.train),
+                )
+            )
+        return dict(
+            z_seq=torch.from_numpy(np.stack([f["z"][t, enc] for t in ix]).astype(np.float32)),
+            actions=torch.from_numpy(act),
+            anchor=torch.from_numpy(f["z"][ref, enc].astype(np.float32)[None]),
+            anchor_action=torch.from_numpy(anchor_act),
+            obj_occ=torch.from_numpy(f["obj_occ"][ix].astype(np.float32)),
+        )
+
+    def write_draw_log_tsv(self, path: Path | str) -> Path:
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        lines = ["sample_index\tepoch\tfile_index\tbase_start\tstride\tstart\tref\tenc\tseq_len\ttrain"]
+        for r in self.draw_log:
+            lines.append(
+                f"{r.sample_index}\t{r.epoch}\t{r.file_index}\t{r.base_start}\t{r.stride}\t"
+                f"{r.start}\t{r.ref}\t{r.enc}\t{r.seq_len}\t{r.train}"
+            )
+        out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return out
 
 
 def compute_action_norm_from_segments(
@@ -600,7 +764,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional Deform360 processed root (<raw>/<uuid>/robot/robot.npy) when full_gripper is not embedded.",
     )
-    parser.add_argument("--no-exceptions", action="store_true", help="Disable named evaluation/lab exceptions.")
+    parser.add_argument(
+        "--erosion-order",
+        choices=sorted(VALID_EROSION_ORDERS),
+        default=EROSION_ORDER_RELEASED,
+        help="Closed-gripper erosion order: 'released' (default, index admitted then erode) or 'full_stream' (erode whole stream first).",
+    )
     parser.add_argument("--seq-len", type=int, default=DEFAULT_SEQ_LEN)
     parser.add_argument("--batch-size", type=int, default=None, help="If set, verify at least one complete batch.")
     args = parser.parse_args(argv)
@@ -610,13 +779,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         latent_files,
         args.out,
         raw_root=args.raw,
-        allow_named_exceptions=not args.no_exceptions,
+        erosion_order=args.erosion_order,
         seq_len=args.seq_len,
     )
     if args.batch_size is not None:
         verify_segment_batches(args.out, seq_len=args.seq_len, batch_size=args.batch_size)
     print(
-        f"[segments] effective={summary['segments']} segments ({summary['frames']} frames, {summary['starts']} starts); "
+        f"[segments] order={args.erosion_order} effective={summary['segments']} segments "
+        f"({summary['frames']} frames, {summary['starts']} starts); "
         f"strict={summary['strict_segments']} segments ({summary['strict_frames']} frames, {summary['strict_starts']} starts)"
     )
     return 0

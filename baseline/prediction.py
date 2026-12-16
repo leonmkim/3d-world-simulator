@@ -1,9 +1,11 @@
 """Prediction file writer, reader, single-pass inference filter, and frame transforms.
 
-Implements the ``wsim_prediction_v1`` HDF5 schema (Section 4.9), the single-pass
-``WorldModel.decode`` inference filter (``scale.max() <= 0.02`` m and ``opacity > 0.003``),
-and exact rigid frame conversion from simulator coordinates back to native recording
-coordinates (including unit scalar-first quaternions and degree-1 spherical harmonics).
+Implements the ``wsim_prediction_v1`` HDF5 schema (Section 4.9 and Contract Update 7),
+the shared Task 2 status vocabulary (``observed_history``, ``predicted``, ``failed:<reason>``),
+the single-pass ``WorldModel.decode`` inference filter (``scale.max() <= 0.02`` m and
+``opacity > 0.003``), separate logging of raw, retained, and active
+(``opacity >= 1/255``) Gaussian counts, and exact rigid frame conversion from simulator
+coordinates back to native recording coordinates.
 """
 
 from __future__ import annotations
@@ -18,18 +20,21 @@ import numpy as np
 PREDICTION_FORMAT_VERSION = "wsim_prediction_v1"
 MAX_GAUSSIAN_SCALE_M = 0.02
 MIN_GAUSSIAN_OPACITY = 0.003
+ACTIVE_GAUSSIAN_OPACITY = 1.0 / 255.0
 
+# Shared status vocabulary matching belt_perception.world_simulator_baseline.formats (Task 2).
 STATUS_OBSERVED_HISTORY = "observed_history"
-STATUS_VALID = "valid"
-STATUS_EMPTY_RAW = "empty_raw"
-STATUS_EMPTY_RETAINED = "empty_retained"
-STATUS_NONFINITE_RAW = "nonfinite_raw"
-STATUS_INVALID_SCALE = "invalid_scale"
-STATUS_INVALID_QUATERNION = "invalid_quaternion"
-STATUS_INVALID_OPACITY = "invalid_opacity"
-STATUS_INVALID_RGB = "invalid_rgb"
-STATUS_NONFINITE_LATENT = "nonfinite_latent"
-STATUS_MISSING = "missing"
+STATUS_PREDICTED = "predicted"
+STATUS_FAILED = "failed"
+STATUS_EMPTY_RAW = "failed:empty_raw"
+STATUS_EMPTY_RETAINED = "failed:empty_retained"
+STATUS_NONFINITE_RAW = "failed:nonfinite_raw"
+STATUS_INVALID_SCALE = "failed:invalid_scale"
+STATUS_INVALID_QUATERNION = "failed:invalid_quaternion"
+STATUS_INVALID_OPACITY = "failed:invalid_opacity"
+STATUS_INVALID_RGB = "failed:invalid_rgb"
+STATUS_NONFINITE_LATENT = "failed:nonfinite_latent"
+STATUS_MISSING = "failed:missing"
 
 # Basis ordering in gsplat degree-1 SH: [Y_{1,-1}, Y_{1,0}, Y_{1,1}] = c1 * [-y, +z, -x].
 _SH1_BASIS_PERM = np.array(
@@ -53,10 +58,30 @@ REQUIRED_METADATA_FIELDS = (
     "first_frame",
     "split_frame",
     "end_frame",
+    "stop_frame",
     "source_start",
     "checkpoint",
     "run_id",
 )
+
+
+def is_valid_prediction_status(status: str) -> bool:
+    """Return True iff ``status`` conforms to the shared ``wsim_prediction_v1`` vocabulary."""
+    return (
+        status == STATUS_OBSERVED_HISTORY
+        or status == STATUS_PREDICTED
+        or status == STATUS_FAILED
+        or status.startswith(f"{STATUS_FAILED}:")
+    )
+
+
+def count_active_gaussians(opacity: np.ndarray) -> int:
+    """Count Gaussians in a retained set with opacity >= 1/255 (Contract Update 7)."""
+    arr = np.asarray(opacity)
+    if arr.size == 0:
+        return 0
+    cmp = arr if np.issubdtype(arr.dtype, np.floating) else arr.astype(np.float64)
+    return int(np.sum(cmp >= cmp.dtype.type(ACTIVE_GAUSSIAN_OPACITY)))
 
 
 @dataclass(frozen=True)
@@ -76,7 +101,16 @@ class PredictionMetadata:
     source_start: int
     checkpoint: str
     run_id: str
+    stop_frame: int | None = None
     format_version: str = PREDICTION_FORMAT_VERSION
+
+    def __post_init__(self) -> None:
+        if self.stop_frame is None:
+            object.__setattr__(self, "stop_frame", int(self.end_frame))
+
+    @property
+    def effective_stop_frame(self) -> int:
+        return int(self.end_frame if self.stop_frame is None else self.stop_frame)
 
     def to_attrs(self) -> dict[str, str | int]:
         return {
@@ -91,6 +125,7 @@ class PredictionMetadata:
             "first_frame": int(self.first_frame),
             "split_frame": int(self.split_frame),
             "end_frame": int(self.end_frame),
+            "stop_frame": self.effective_stop_frame,
             "source_start": int(self.source_start),
             "checkpoint": str(self.checkpoint),
             "run_id": str(self.run_id),
@@ -99,7 +134,11 @@ class PredictionMetadata:
 
 @dataclass(frozen=True)
 class PredictionFrame:
-    """One endpoint in a prediction rollout, stored in native recording coordinates."""
+    """One endpoint in a prediction rollout, stored in native recording coordinates.
+
+    Logs ``raw_count``, ``kept_count`` (retained: scale.max() <= 0.02 m and opacity > 0.003),
+    and ``active_count`` (retained subset with opacity >= 1/255) separately.
+    """
 
     index: int
     status: str
@@ -110,12 +149,21 @@ class PredictionFrame:
     quaternion_wxyz: np.ndarray  # float32 [K, 4]
     opacity: np.ndarray  # float32 [K]
     rgb: np.ndarray  # float32 [K, 3] in [0, 1]
+    active_count: int | None = None
     sh1: np.ndarray | None = None  # optional float32 [K, 3, 3]
     occupied_xyz: np.ndarray | None = None  # optional float32 [M, 3]
 
+    def __post_init__(self) -> None:
+        if self.active_count is None:
+            object.__setattr__(self, "active_count", count_active_gaussians(self.opacity))
+
+    @property
+    def retained_count(self) -> int:
+        return int(self.kept_count)
+
     @property
     def is_valid(self) -> bool:
-        return self.status in (STATUS_VALID, STATUS_OBSERVED_HISTORY)
+        return self.status in (STATUS_PREDICTED, STATUS_OBSERVED_HISTORY)
 
 
 @dataclass(frozen=True)
@@ -127,7 +175,7 @@ class PredictionRecord:
 
     @property
     def last_valid_frame(self) -> int | None:
-        valid = [f.index for f in self.frames if f.status == STATUS_VALID]
+        valid = [f.index for f in self.frames if f.status == STATUS_PREDICTED]
         return valid[-1] if valid else None
 
     @property
@@ -257,12 +305,7 @@ def quat_wxyz_mul(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
 
 
 def rotate_sh1(sh1: np.ndarray, dst_R_src: np.ndarray) -> np.ndarray:
-    """Rotate degree-1 spherical harmonic coefficients ``[N, 3, 3]`` by ``dst_R_src``.
-
-    With ``gsplat`` degree-1 basis ``b(d) = c1 * P @ d`` where ``P`` maps ``(x,y,z)`` to
-    ``(-y, +z, -x)``, a direction ``d_dst = dst_R_src @ d_src`` preserves directional color
-    ``b(d_dst)^T c_dst == b(d_src)^T c_src`` iff ``c_dst = (P @ dst_R_src @ P^T) @ c_src``.
-    """
+    """Rotate degree-1 spherical harmonic coefficients ``[N, 3, 3]`` by ``dst_R_src``."""
     coeffs = np.asarray(sh1, dtype=np.float64)
     if coeffs.ndim != 3 or coeffs.shape[1:] != (3, 3):
         raise ValueError(f"Expected sh1 shape (N, 3, 3), got {coeffs.shape}.")
@@ -281,12 +324,7 @@ def transform_gaussians_rigid(
     dst_T_src: np.ndarray,
     sh1: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
-    """Apply a proper rigid transform ``dst_T_src`` to Gaussian splat parameters.
-
-    Centers transform as ``R p + t``, Gaussian orientations transform as ``R R_gaussian``
-    (equivalently ``q(R) * q_gaussian``), degree-1 SH rotates with ``R``, and scales,
-    opacity, and direct RGB are unchanged.
-    """
+    """Apply a proper rigid transform ``dst_T_src`` to Gaussian splat parameters."""
     T = check_proper_rigid_transform(dst_T_src, name="dst_T_src")
     R = T[:3, :3]
     t = T[:3, 3]
@@ -318,13 +356,16 @@ def make_failed_frame(
     has_occupied: bool = False,
 ) -> PredictionFrame:
     """Create an explicit failure endpoint with zero retained Gaussians."""
-    if status in (STATUS_VALID, STATUS_OBSERVED_HISTORY):
-        raise ValueError(f"make_failed_frame requires a failure status, got {status!r}.")
+    if not (status == STATUS_FAILED or status.startswith(f"{STATUS_FAILED}:")):
+        raise ValueError(
+            f"make_failed_frame requires status 'failed' or 'failed:<reason>', got {status!r}."
+        )
     return PredictionFrame(
         index=int(index),
         status=str(status),
         raw_count=int(raw_count),
         kept_count=0,
+        active_count=0,
         xyz=np.zeros((0, 3), dtype=np.float32),
         scale=np.zeros((0, 3), dtype=np.float32),
         quaternion_wxyz=np.zeros((0, 4), dtype=np.float32),
@@ -345,14 +386,14 @@ def filter_and_transform_gaussians(
     already_filtered: bool = False,
     occupied_xyz_model: np.ndarray | None = None,
 ) -> PredictionFrame:
-    """Apply the Section 4.9 decode filter once and map retained Gaussians to native frame.
+    """Apply the Section 4.9 / Update 7 decode filter once and map retained Gaussians to native frame.
 
     Checks raw finiteness, positive scales, nonzero quaternion norms, opacity in ``[0, 1]``,
-    and direct RGB in ``[0, 1]`` BEFORE filtering. Retains Gaussians with
-    ``scale.max() <= 0.02`` m and ``opacity > 0.003``. Converts retained centers, orientations,
-    optional ``sh1``, and optional ``occupied_xyz_model`` via ``inv(model_T_world)``.
-    Direct ``[0, 1]`` RGB is stored without a second conversion (pass ``signed_rgb=True`` only
-    for raw ``[-1, 1]`` head outputs that have not yet been mapped).
+    and direct RGB in ``[0, 1]`` BEFORE filtering. Retains one decoded set with
+    ``scale.max() <= 0.02`` m and ``opacity > 0.003`` for distance, silhouette, and rendering,
+    and logs ``raw_count``, ``kept_count`` (retained), and ``active_count``
+    (``opacity >= 1/255``) separately. Converts retained centers, orientations, optional
+    ``sh1``, and optional ``occupied_xyz_model`` via ``inv(model_T_world)``.
     """
     if already_filtered:
         raise ValueError(
@@ -409,7 +450,6 @@ def filter_and_transform_gaussians(
             f"xyz={xyz.shape}, scale={scale.shape}, quat={quat.shape}, opacity={opacity.shape}, rgb={rgb.shape}"
         )
 
-    # Pre-filter validity checks (Section 4.9: check raw finite values and positive scales before filtering).
     arrays_to_check = [xyz, scale, quat, opacity, rgb]
     if sh1 is not None:
         arrays_to_check.append(sh1)
@@ -463,13 +503,13 @@ def filter_and_transform_gaussians(
             )
         rgb01 = rgb
 
-    # Single-pass WorldModel.decode inference filter (Section 4.9), preserving input float
-    # precision so float32 boundary values (0.02 m, 0.003) match PyTorch WorldModel.decode.
+    # Single-pass WorldModel.decode inference filter (Section 4.9 / Update 7), preserving input
+    # float precision so float32 boundary values (0.02 m, 0.003) match PyTorch WorldModel.decode.
     scale_cmp = scale_raw if np.issubdtype(scale_raw.dtype, np.floating) else scale
     opacity_cmp = opacity_raw if np.issubdtype(opacity_raw.dtype, np.floating) else opacity
-    keep = (
-        scale_cmp.max(axis=1) <= scale_cmp.dtype.type(MAX_GAUSSIAN_SCALE_M)
-    ) & (opacity_cmp > opacity_cmp.dtype.type(MIN_GAUSSIAN_OPACITY))
+    keep = (scale_cmp.max(axis=1) <= scale_cmp.dtype.type(MAX_GAUSSIAN_SCALE_M)) & (
+        opacity_cmp > opacity_cmp.dtype.type(MIN_GAUSSIAN_OPACITY)
+    )
     kept_count = int(keep.sum())
     if kept_count == 0:
         return make_failed_frame(
@@ -480,6 +520,7 @@ def filter_and_transform_gaussians(
             has_occupied=has_occ,
         )
 
+    active_count = count_active_gaussians(opacity_cmp[keep])
     transformed = transform_gaussians_rigid(
         xyz=xyz[keep],
         scale=scale[keep],
@@ -503,9 +544,10 @@ def filter_and_transform_gaussians(
 
     return PredictionFrame(
         index=int(frame_index),
-        status=STATUS_OBSERVED_HISTORY if is_observed_history else STATUS_VALID,
+        status=STATUS_OBSERVED_HISTORY if is_observed_history else STATUS_PREDICTED,
         raw_count=raw_count,
         kept_count=kept_count,
+        active_count=active_count,
         xyz=transformed["xyz"],
         scale=transformed["scale"],
         quaternion_wxyz=transformed["quaternion_wxyz"],
@@ -521,7 +563,7 @@ def write_prediction(
     metadata: PredictionMetadata,
     frames: Sequence[PredictionFrame],
 ) -> Path:
-    """Write a ``wsim_prediction_v1`` HDF5 file."""
+    """Write a ``wsim_prediction_v1`` HDF5 file compatible with Task 2's shared reader."""
     if not frames:
         raise ValueError("Cannot write a prediction file with zero frames.")
     if metadata.format_version != PREDICTION_FORMAT_VERSION:
@@ -535,10 +577,30 @@ def write_prediction(
     indices = np.array([f.index for f in frames], dtype=np.int64)
     if len(indices) > 1 and np.any(np.diff(indices) <= 0):
         raise ValueError("Prediction frame indices must be strictly increasing.")
+    stop_bound = min(int(metadata.end_frame), metadata.effective_stop_frame)
+    if int(indices[0]) < metadata.first_frame or int(indices[-1]) >= stop_bound:
+        raise ValueError(
+            f"Prediction frame indices [{int(indices[0])}, {int(indices[-1])}] fall outside "
+            f"[{metadata.first_frame}, {stop_bound})."
+        )
 
     statuses = [str(f.status) for f in frames]
+    for pos, st in enumerate(statuses):
+        if not is_valid_prediction_status(st):
+            raise ValueError(
+                f"Invalid status {st!r} at row {pos}; expected 'observed_history', 'predicted', or 'failed[:reason]'."
+            )
+        if st == STATUS_PREDICTED and frames[pos].kept_count == 0:
+            raise ValueError(f"Predicted row {pos} (frame {frames[pos].index}) has zero retained Gaussians.")
+
     raw_counts = np.array([f.raw_count for f in frames], dtype=np.int64)
     kept_counts = np.array([f.kept_count for f in frames], dtype=np.int64)
+    active_counts = np.array(
+        [count_active_gaussians(f.opacity) if f.active_count is None else int(f.active_count) for f in frames],
+        dtype=np.int64,
+    )
+    if np.any(active_counts < 0) or np.any(active_counts > kept_counts) or np.any(kept_counts > raw_counts):
+        raise ValueError("Invalid Gaussian counts: require 0 <= active_count <= kept_count <= raw_count.")
 
     offsets = np.zeros(len(frames) + 1, dtype=np.int64)
     for i, fr in enumerate(frames):
@@ -588,6 +650,7 @@ def write_prediction(
         fg.create_dataset("status", data=np.asarray(statuses, dtype=object), dtype=str_dtype)
         fg.create_dataset("raw_count", data=raw_counts, dtype=np.int64)
         fg.create_dataset("kept_count", data=kept_counts, dtype=np.int64)
+        fg.create_dataset("active_count", data=active_counts, dtype=np.int64)
 
         gg = h5.create_group("gaussians")
         gg.create_dataset("offsets", data=offsets, dtype=np.int64)
@@ -641,6 +704,7 @@ def read_prediction(path: Path | str) -> PredictionRecord:
             first_frame=int(h5.attrs["first_frame"]),
             split_frame=int(h5.attrs["split_frame"]),
             end_frame=int(h5.attrs["end_frame"]),
+            stop_frame=int(h5.attrs["stop_frame"]),
             source_start=int(h5.attrs["source_start"]),
             checkpoint=_decode_str(h5.attrs["checkpoint"]),
             run_id=_decode_str(h5.attrs["run_id"]),
@@ -649,8 +713,16 @@ def read_prediction(path: Path | str) -> PredictionRecord:
         indices = np.asarray(h5["frames/index"][:], dtype=np.int64)
         raw_statuses = h5["frames/status"][:]
         statuses = [_decode_str(s) for s in raw_statuses]
+        for pos, st in enumerate(statuses):
+            if not is_valid_prediction_status(st):
+                raise ValueError(f"{in_path}: invalid status {st!r} at row {pos}.")
         raw_counts = np.asarray(h5["frames/raw_count"][:], dtype=np.int64)
         kept_counts = np.asarray(h5["frames/kept_count"][:], dtype=np.int64)
+        active_counts = (
+            np.asarray(h5["frames/active_count"][:], dtype=np.int64)
+            if "frames/active_count" in h5
+            else None
+        )
 
         offsets = np.asarray(h5["gaussians/offsets"][:], dtype=np.int64)
         xyz_all = np.asarray(h5["gaussians/xyz"][:], dtype=np.float32)
@@ -675,16 +747,19 @@ def read_prediction(path: Path | str) -> PredictionRecord:
         if has_occ and occ_offsets is not None and occ_all is not None:
             oa, ob = int(occ_offsets[i]), int(occ_offsets[i + 1])
             occ_slice = occ_all[oa:ob]
+        opac_slice = opacity_all[a:b]
+        act_c = int(active_counts[i]) if active_counts is not None else count_active_gaussians(opac_slice)
         frames.append(
             PredictionFrame(
                 index=int(indices[i]),
                 status=statuses[i],
                 raw_count=int(raw_counts[i]),
                 kept_count=int(kept_counts[i]),
+                active_count=act_c,
                 xyz=xyz_all[a:b],
                 scale=scale_all[a:b],
                 quaternion_wxyz=quat_all[a:b],
-                opacity=opacity_all[a:b],
+                opacity=opac_slice,
                 rgb=rgb_all[a:b],
                 sh1=None if sh1_all is None else sh1_all[a:b],
                 occupied_xyz=occ_slice,

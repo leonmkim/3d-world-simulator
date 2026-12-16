@@ -1,13 +1,15 @@
 """Open-loop rollout, stationary control, decoded persistence, true-history diagnostic,
-and final-stage checkpoint selection for the released Deform360 dynamics (``SpatialCoarse``).
+trainer curve parsing, history-noise logging, and final-stage checkpoint selection for
+the released Deform360 dynamics (``SpatialCoarse``).
 """
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-import json
+import math
 from pathlib import Path
+import re
 from typing import Callable, Mapping, Sequence
 
 import h5py
@@ -16,28 +18,29 @@ import torch
 
 from baseline.prediction import (
     PredictionFrame,
-    PredictionMetadata,
     STATUS_NONFINITE_LATENT,
     STATUS_OBSERVED_HISTORY,
-    STATUS_VALID,
+    STATUS_PREDICTED,
     filter_and_transform_gaussians,
     make_failed_frame,
-    write_prediction,
 )
 from baseline.segments import (
     POSE_KIND_DEFORM360,
-    POSE_KIND_LAB,
     gripper_to_actions,
     normalize_gripper_array,
 )
 from deform360.data import with_stride
-from deform360.model import ACTION_DIM, BOUNDS, GRID, N_HISTORY, SpatialCoarse
+from deform360.model import ACTION_DIM, GRID, N_HISTORY, SpatialCoarse
 from deform360.prepare import Y_UP_TO_Z_UP
-from deform360.train import INFER_HIST_NOISE, step as dynamics_step
+from deform360.train import INFER_HIST_NOISE, MAX_HIST_NOISE, step as dynamics_step
 
 DEFAULT_AR_SCHEDULE = (1, 2, 3, 4, 5)
 DEFAULT_AR_SCHEDULE_EPOCHS = (20, 40, 60, 80, 240)
 ROLLING_OR_MIXED_CHECKPOINT_NAMES = frozenset({"best.pth", "latest.pth"})
+
+START_RULE_FIVE_FRAME = "five_real_seed"
+START_RULE_ONE_FRAME = "one_frame_repeat_5"
+VALID_START_RULES = frozenset({START_RULE_FIVE_FRAME, START_RULE_ONE_FRAME})
 
 CONTROL_RECORDED = "recorded"
 CONTROL_STATIONARY = "stationary"
@@ -46,17 +49,27 @@ CONTROL_TRUE_HISTORY = "true_history_recorded"
 
 METHOD_OPEN_LOOP = "world_simulator_open_loop"
 METHOD_STATIONARY = "world_simulator_stationary_control"
+METHOD_OPEN_LOOP_ONE_FRAME = "world_simulator_open_loop_one_frame_start"
+METHOD_STATIONARY_ONE_FRAME = "world_simulator_stationary_control_one_frame_start"
 METHOD_PERSISTENCE = "world_simulator_decoded_persistence"
 METHOD_TRUE_HISTORY = "world_simulator_true_history_diagnostic"
 
 DecodeFn = Callable[[torch.Tensor], Mapping[str, object] | None]
+
+_TRAINER_LINE_RE = re.compile(
+    r"\[ep\s+(?P<epoch>\d+)\]\s+ar\s+(?P<max_ar>\d+)\s+"
+    r"train\s+(?P<train>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|nan|inf|-inf)\s+"
+    r"val\s+(?P<val>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|nan|inf|-inf)\s+"
+    r"lr\s+(?P<lr>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|nan|inf|-inf)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
 class ActionTraceRow:
     """Per-step causal record of history, anchor, reads, and target action."""
 
-    step_index: int  # 1-based prediction step (1 corresponds to target s+5)
+    step_index: int  # 1-based prediction step (1 corresponds to first target)
     target_frame: int
     anchor_frame: int
     history_frames: tuple[int, ...]
@@ -74,10 +87,14 @@ class RolloutResult:
 
     frame_indices: np.ndarray  # int64 [U] covering [s, ..., e-1]
     latents: np.ndarray  # float32 [U, 8, 32, 32, 32] (NaN on failed steps)
-    statuses: tuple[str, ...]  # length U
-    trace: tuple[ActionTraceRow, ...]  # length U - 5
+    statuses: tuple[str, ...]  # length U, shared Task 2 vocabulary
+    trace: tuple[ActionTraceRow, ...]
     control_rule: str
     method: str
+    start_rule: str = START_RULE_FIVE_FRAME
+    stop_frame: int | None = None
+    run_seed: int = 0
+    generator_reset_before_frame: int | None = None
     frames: tuple[PredictionFrame, ...] | None = None
 
 
@@ -105,6 +122,174 @@ class CheckpointSelectionResult:
     required_horizon: int
 
 
+@dataclass(frozen=True)
+class TrainerCurveRow:
+    """One epoch parsed from ``deform360/train.py`` stdout."""
+
+    epoch: int
+    max_ar: int
+    eval_horizon: int
+    train_loss: float
+    val_loss: float
+    lr: float
+    train_finite: bool
+    val_finite: bool
+
+
+@dataclass(frozen=True)
+class HistoryNoiseDraw:
+    """Recorded history-noise draw for training or inference auditing (Contract Update 6)."""
+
+    step_index: int
+    epoch: int
+    ar_step: int
+    mode: str  # "train" | "infer"
+    seed: int
+    noise_std: tuple[float, ...]  # 5 history slots
+    perturbation_l2: float
+
+
+class HistoryNoiseRecorder:
+    """Deterministic history-noise sampler and recorder (Contract Update 6).
+
+    Samples training history noise ``U(0, MAX_HIST_NOISE)`` and Gaussian perturbations using
+    a dedicated seeded ``torch.Generator``, or records inference noise labels
+    ``INFER_HIST_NOISE = 0.02`` without modifying ``deform360/train.py``.
+    """
+
+    def __init__(self, *, seed: int = 0, device: str | torch.device = "cpu") -> None:
+        self.seed = int(seed)
+        self.device = torch.device(device)
+        self.generator = torch.Generator(device=self.device)
+        self.generator.manual_seed(self.seed)
+        self.draws: list[HistoryNoiseDraw] = []
+
+    def reset(self, seed: int | None = None) -> None:
+        if seed is not None:
+            self.seed = int(seed)
+        self.generator = torch.Generator(device=self.device)
+        self.generator.manual_seed(self.seed)
+
+    def sample_train(
+        self,
+        z_hist: torch.Tensor,
+        *,
+        step_index: int,
+        epoch: int = 0,
+        ar_step: int = 0,
+        max_hist_noise: float = MAX_HIST_NOISE,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Draw and record training history noise for ``z_hist`` ``[B, 5, 8, 32, 32, 32]``."""
+        if z_hist.ndim != 6 or z_hist.shape[1] != N_HISTORY:
+            raise ValueError(f"Expected z_hist shape (B, {N_HISTORY}, ...), got {tuple(z_hist.shape)}.")
+        dev = z_hist.device
+        if self.generator.device != dev:
+            self.device = dev
+            self.generator = torch.Generator(device=dev)
+            self.generator.manual_seed(self.seed)
+        B = z_hist.shape[0]
+        noise = torch.rand((B, N_HISTORY), generator=self.generator, device=dev, dtype=torch.float32) * float(
+            max_hist_noise
+        )
+        eps = torch.randn(z_hist.shape, generator=self.generator, device=dev, dtype=z_hist.dtype)
+        pert = eps * noise[:, :, None, None, None, None].to(z_hist.dtype)
+        noisy = z_hist + pert
+        for b in range(B):
+            self.draws.append(
+                HistoryNoiseDraw(
+                    step_index=int(step_index),
+                    epoch=int(epoch),
+                    ar_step=int(ar_step),
+                    mode="train",
+                    seed=self.seed,
+                    noise_std=tuple(float(v) for v in noise[b].detach().cpu().tolist()),
+                    perturbation_l2=float(torch.linalg.vector_norm(pert[b].float()).item()),
+                )
+            )
+        return noisy, noise
+
+    def record_infer(
+        self,
+        *,
+        step_index: int,
+        ar_step: int = 0,
+        infer_hist_noise: float = INFER_HIST_NOISE,
+    ) -> None:
+        self.draws.append(
+            HistoryNoiseDraw(
+                step_index=int(step_index),
+                epoch=-1,
+                ar_step=int(ar_step),
+                mode="infer",
+                seed=self.seed,
+                noise_std=(float(infer_hist_noise),) * N_HISTORY,
+                perturbation_l2=0.0,
+            )
+        )
+
+    def write_tsv(self, path: Path | str) -> Path:
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        header = "step_index\tepoch\tar_step\tmode\tseed\tn0\tn1\tn2\tn3\tn4\tperturbation_l2"
+        lines = [header]
+        for d in self.draws:
+            ns = "\t".join(f"{v:.8f}" for v in d.noise_std)
+            lines.append(
+                f"{d.step_index}\t{d.epoch}\t{d.ar_step}\t{d.mode}\t{d.seed}\t{ns}\t{d.perturbation_l2:.8f}"
+            )
+        out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return out
+
+
+def check_finite_loss_and_grads(loss: torch.Tensor, model: torch.nn.Module) -> tuple[bool, str]:
+    """Verify loss and all non-None parameter gradients are finite before an optimizer step."""
+    if not bool(torch.isfinite(loss).all()):
+        return False, f"nonfinite_loss:{float(loss.detach().cpu().item())}"
+    for name, param in model.named_parameters():
+        if param.grad is not None and not bool(torch.isfinite(param.grad).all()):
+            return False, f"nonfinite_grad:{name}"
+    return True, "ok"
+
+
+def parse_trainer_log(log_text: str) -> list[TrainerCurveRow]:
+    """Parse stdout lines emitted by ``deform360/train.py`` into structured curve rows."""
+    rows: list[TrainerCurveRow] = []
+    for match in _TRAINER_LINE_RE.finditer(log_text):
+        ep = int(match.group("epoch"))
+        max_ar = int(match.group("max_ar"))
+        tr = float(match.group("train"))
+        va = float(match.group("val"))
+        lr = float(match.group("lr"))
+        rows.append(
+            TrainerCurveRow(
+                epoch=ep,
+                max_ar=max_ar,
+                eval_horizon=1 + max_ar,
+                train_loss=tr,
+                val_loss=va,
+                lr=lr,
+                train_finite=math.isfinite(tr),
+                val_finite=math.isfinite(va),
+            )
+        )
+    return rows
+
+
+def write_training_curve_tsv(log_path: Path | str, out_tsv: Path | str) -> list[TrainerCurveRow]:
+    """Parse a ``deform360/train.py`` log file and write a tab-separated curve file."""
+    rows = parse_trainer_log(Path(log_path).read_text(encoding="utf-8"))
+    out = Path(out_tsv)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["epoch\tmax_ar\teval_horizon\ttrain_loss\tval_loss\tlr\ttrain_finite\tval_finite"]
+    for r in rows:
+        lines.append(
+            f"{r.epoch}\t{r.max_ar}\t{r.eval_horizon}\t{r.train_loss:.6f}\t"
+            f"{r.val_loss:.6f}\t{r.lr:.6e}\t{r.train_finite}\t{r.val_finite}"
+        )
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return rows
+
+
 def _decode_attr(value) -> str:
     if isinstance(value, bytes):
         return value.decode("utf-8")
@@ -118,6 +303,40 @@ def _default_model_T_world(pose_kind: str) -> np.ndarray:
     if pose_kind == POSE_KIND_DEFORM360:
         T[:3, :3] = Y_UP_TO_Z_UP.astype(np.float64)
     return T
+
+
+def _numpy_safe_globals_for_trainer_checkpoint() -> list[object]:
+    """Exact NumPy types needed for ``weights_only=True`` loading of ``deform360/train.py`` checkpoints."""
+    reconstruct = np._core.multiarray._reconstruct
+    scalar = np._core.multiarray.scalar
+    return [
+        reconstruct,
+        (reconstruct, "numpy.core.multiarray._reconstruct"),
+        scalar,
+        (scalar, "numpy.core.multiarray.scalar"),
+        np.ndarray,
+        np.dtype,
+        np.dtypes.Float32DType,
+        np.dtypes.Float64DType,
+        np.dtypes.Int64DType,
+        np.dtypes.Int32DType,
+        np.dtypes.UInt8DType,
+        np.dtypes.BoolDType,
+        np.float32,
+        np.float64,
+        np.int64,
+        np.int32,
+    ]
+
+
+def restricted_load_dynamics_checkpoint(checkpoint_path: Path | str) -> dict:
+    """Load a ``deform360/train.py`` checkpoint with ``weights_only=True`` and NumPy array allowlist.
+
+    Never disables ``weights_only=True``. Allows only the NumPy array/scalar reconstruction
+    types that the released trainer writes for ``action_mean`` and ``action_std``.
+    """
+    with torch.serialization.safe_globals(_numpy_safe_globals_for_trainer_checkpoint()):
+        return torch.load(checkpoint_path, map_location="cpu", weights_only=True)
 
 
 def bind_workspace(
@@ -165,13 +384,14 @@ def load_frozen_dynamics(
 ) -> tuple[SpatialCoarse, np.ndarray, np.ndarray]:
     """Build or load a frozen ``SpatialCoarse`` model in eval mode with frozen normalization.
 
-    Never enables gradients or optimizer state. Applies workspace binding after loading
-    weights (Section 4.4).
+    Uses restricted ``weights_only=True`` loading with NumPy array allowlist so checkpoints
+    written by ``deform360/train.py`` restore both weights and saved ``action_mean``/``action_std``
+    without disabling restricted unpickling. Applies workspace binding after loading weights.
     """
     dev = torch.device(device)
     ck = None
     if checkpoint_path is not None:
-        ck = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+        ck = restricted_load_dynamics_checkpoint(checkpoint_path)
         if isinstance(ck, dict) and "args" in ck and isinstance(ck["args"], dict) and "width" in ck["args"]:
             width = int(ck["args"]["width"])
     model = SpatialCoarse(width=width).to(dev)
@@ -217,39 +437,70 @@ def _extract_latent_variant(z: np.ndarray | torch.Tensor, *, variant: int = 0) -
     return arr
 
 
+def _enforce_exclusive_stop_frame(
+    frame_indices: np.ndarray, *, stop_frame: int | None, min_first_target: int
+) -> int:
+    """Validate explicit exclusive ``stop_frame`` and refuse any request at or beyond it."""
+    if stop_frame is None:
+        return int(frame_indices[-1]) + 1
+    sf = int(stop_frame)
+    if sf <= min_first_target:
+        raise ValueError(
+            f"Exclusive stop_frame={sf} leaves no target frame (first target is {min_first_target})."
+        )
+    max_req = int(frame_indices[-1])
+    if max_req >= sf:
+        raise ValueError(
+            f"Refused rollout request reaching frame {max_req} at or beyond exclusive stop_frame={sf}."
+        )
+    return sf
+
+
 def _validate_seed_and_controls(
     seed_frame_indices: np.ndarray,
     controller_frame_indices: np.ndarray,
     controller_gripper: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    *,
+    start_rule: str = START_RULE_FIVE_FRAME,
+    stop_frame: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    if start_rule not in VALID_START_RULES:
+        raise ValueError(f"Unsupported start_rule {start_rule!r}; expected one of {sorted(VALID_START_RULES)}.")
+    required_seed_len = N_HISTORY if start_rule == START_RULE_FIVE_FRAME else 1
+
     seed_idx = np.asarray(seed_frame_indices, dtype=np.int64)
-    if seed_idx.ndim != 1 or len(seed_idx) != N_HISTORY:
+    if seed_idx.ndim != 1 or len(seed_idx) != required_seed_len:
         raise ValueError(
-            f"A forecast seed must contain exactly {N_HISTORY} real states, got shape {seed_idx.shape}."
+            f"start_rule={start_rule!r} requires exactly {required_seed_len} real seed state(s), "
+            f"got shape {seed_idx.shape}."
         )
-    if not np.all(np.diff(seed_idx) == 1):
+    if len(seed_idx) > 1 and not np.all(np.diff(seed_idx) == 1):
         raise ValueError(f"Seed frame indices must be strictly consecutive step 1, got {seed_idx.tolist()}.")
 
     ctrl_idx = np.asarray(controller_frame_indices, dtype=np.int64)
-    if ctrl_idx.ndim != 1 or len(ctrl_idx) <= N_HISTORY:
+    if ctrl_idx.ndim != 1 or len(ctrl_idx) <= required_seed_len:
         raise ValueError(
-            f"Controller trajectory must cover the {N_HISTORY} seed frames plus at least one target "
-            f"(length >= {N_HISTORY + 1}), got length {len(ctrl_idx)}."
+            f"Controller trajectory must cover the {required_seed_len} seed frame(s) plus at least one target "
+            f"(length >= {required_seed_len + 1}), got length {len(ctrl_idx)}."
         )
     if not np.all(np.diff(ctrl_idx) == 1):
         raise ValueError("Controller frame indices must be strictly consecutive step 1.")
-    if not np.array_equal(ctrl_idx[:N_HISTORY], seed_idx):
+    if not np.array_equal(ctrl_idx[:required_seed_len], seed_idx):
         raise ValueError(
-            f"Controller trajectory must start with the 5 seed frames {seed_idx.tolist()}, "
-            f"got {ctrl_idx[:N_HISTORY].tolist()}."
+            f"Controller trajectory must start with the seed frames {seed_idx.tolist()}, "
+            f"got {ctrl_idx[:required_seed_len].tolist()}."
         )
+
+    eff_stop = _enforce_exclusive_stop_frame(
+        ctrl_idx, stop_frame=stop_frame, min_first_target=int(seed_idx[-1]) + 1
+    )
 
     grip = normalize_gripper_array(controller_gripper)
     if len(grip) != len(ctrl_idx):
         raise ValueError(
             f"controller_gripper length {len(grip)} != controller_frame_indices length {len(ctrl_idx)}."
         )
-    return seed_idx, ctrl_idx, grip
+    return seed_idx, ctrl_idx, grip, eff_stop
 
 
 def _decode_frame_from_latent(
@@ -287,30 +538,45 @@ def run_open_loop_rollout(
     action_std: np.ndarray,
     model_T_world: np.ndarray | None = None,
     control_rule: str = CONTROL_RECORDED,
+    start_rule: str = START_RULE_FIVE_FRAME,
+    stop_frame: int | None = None,
+    run_seed: int = 0,
+    noise_recorder: HistoryNoiseRecorder | None = None,
     decode_fn: DecodeFn | None = None,
     signed_rgb: bool = False,
     device: str | torch.device | None = None,
     bf16: bool = False,
     variant: int = 0,
 ) -> RolloutResult:
-    """Run normal open-loop rollout (or stationary-control comparison) from a 5-frame seed.
+    """Run normal open-loop rollout (or stationary-control comparison) from a seed.
 
-    Accepts ONLY the five-frame seed, prescribed controls, frozen model, and frozen
-    action statistics; has no reference-file argument and never reads observations beyond
-    ``s+4``. Feeds back only predicted latents with unit stride, clean history, noise label
-    ``0.02``, and fixed reference anchor at ``s``.
+    Accepts ONLY the seed latents, prescribed controls, frozen model, and frozen action
+    statistics; has no reference-file argument and never reads observations beyond the seed.
+    - ``start_rule="five_real_seed"`` (default): 5 real states ``[s..s+4]``, first target ``s+5``.
+    - ``start_rule="one_frame_repeat_5"`` (labelled inference-only option): 1 real state ``[s]``
+      repeated 5 times into history with fixed anchor ``s``, first target ``s+1``.
+    - ``stop_frame``: explicit exclusive upper bound; any request reaching ``stop_frame`` is
+      refused before running dynamics (Contract Update 7).
+    - Resets a dedicated generator to ``run_seed`` immediately before the first predicted step
+      (``s+5`` for five-frame seed, ``s+1`` for one-frame start) under an isolated RNG fork
+      (Contract Update 6).
     """
     if control_rule not in (CONTROL_RECORDED, CONTROL_STATIONARY):
         raise ValueError(
             f"control_rule must be {CONTROL_RECORDED!r} or {CONTROL_STATIONARY!r}, got {control_rule!r}."
         )
 
-    seed_idx, ctrl_idx, grip = _validate_seed_and_controls(
-        seed_frame_indices, controller_frame_indices, controller_gripper
+    seed_idx, ctrl_idx, grip, eff_stop = _validate_seed_and_controls(
+        seed_frame_indices,
+        controller_frame_indices,
+        controller_gripper,
+        start_rule=start_rule,
+        stop_frame=stop_frame,
     )
+    n_seed = len(seed_idx)
     z_seed_np = _extract_latent_variant(seed_latents, variant=variant)
-    if len(z_seed_np) != N_HISTORY:
-        raise ValueError(f"Expected {N_HISTORY} seed latents, got {len(z_seed_np)}.")
+    if len(z_seed_np) != n_seed:
+        raise ValueError(f"Expected {n_seed} seed latent(s) for start_rule={start_rule!r}, got {len(z_seed_np)}.")
     if not np.isfinite(z_seed_np).all():
         raise ValueError("Seed latents contain non-finite values.")
 
@@ -323,7 +589,7 @@ def run_open_loop_rollout(
 
     effective_actions_22 = actions_22.copy()
     if control_rule == CONTROL_STATIONARY:
-        effective_actions_22[N_HISTORY:] = actions_22[N_HISTORY - 1]
+        effective_actions_22[n_seed:] = actions_22[n_seed - 1]
 
     actions_23 = with_stride(effective_actions_22, 1)
     norm_act_np = ((actions_23 - mean) / std).astype(np.float32)
@@ -335,15 +601,15 @@ def run_open_loop_rollout(
     use_autocast = bool(bf16 and dev.type == "cuda")
     U = len(ctrl_idx)
     out_latents = np.full((U, 8, GRID, GRID, GRID), np.nan, dtype=np.float32)
-    out_latents[:N_HISTORY] = z_seed_np
-    statuses: list[str] = [STATUS_OBSERVED_HISTORY] * N_HISTORY
+    out_latents[:n_seed] = z_seed_np
+    statuses: list[str] = [STATUS_OBSERVED_HISTORY] * n_seed
     pred_frames: list[PredictionFrame] | None = [] if decode_fn is not None else None
 
     z_seed_t = torch.from_numpy(z_seed_np).to(dev)
     norm_act_t = torch.from_numpy(norm_act_np).to(dev)
 
     if decode_fn is not None and pred_frames is not None:
-        for i in range(N_HISTORY):
+        for i in range(n_seed):
             pred_frames.append(
                 _decode_frame_from_latent(
                     z_seed_t[i],
@@ -357,23 +623,48 @@ def run_open_loop_rollout(
 
     anchor = z_seed_t[0:1].unsqueeze(0)  # (1, 1, 8, 32, 32, 32)
     anchor_action = norm_act_t[0:1].unsqueeze(0)  # (1, 1, 23)
-    z_hist = z_seed_t.unsqueeze(0)  # (1, 5, 8, 32, 32, 32)
-    a_hist = norm_act_t[:N_HISTORY].unsqueeze(0)  # (1, 5, 23)
-    noise = torch.full((1, N_HISTORY), INFER_HIST_NOISE, device=dev, dtype=torch.float32)
+    if start_rule == START_RULE_FIVE_FRAME:
+        z_hist = z_seed_t.unsqueeze(0)  # (1, 5, 8, 32, 32, 32)
+        a_hist = norm_act_t[:N_HISTORY].unsqueeze(0)  # (1, 5, 23)
+        hist_frames = [int(x) for x in seed_idx]
+        hist_sources = ["observed"] * N_HISTORY
+    else:
+        # Labelled inference-only one-frame start: repeat frame s five times.
+        z_hist = z_seed_t[0:1].expand(N_HISTORY, -1, -1, -1, -1).contiguous().unsqueeze(0)
+        a_hist = norm_act_t[0:1].expand(N_HISTORY, -1).contiguous().unsqueeze(0)
+        hist_frames = [int(seed_idx[0])] * N_HISTORY
+        hist_sources = ["observed_repeated"] * N_HISTORY
 
+    noise = torch.full((1, N_HISTORY), INFER_HIST_NOISE, device=dev, dtype=torch.float32)
     anchor_frame = int(seed_idx[0])
-    hist_frames = [int(x) for x in seed_idx]
-    hist_sources = ["observed"] * N_HISTORY
+    first_target_frame = int(ctrl_idx[n_seed])
     trace: list[ActionTraceRow] = []
     failed = False
 
-    with torch.no_grad():
-        for k in range(N_HISTORY, U):
+    # Contract Update 6: reset a dedicated generator to run_seed immediately before step s+5
+    # (or s+1 for one-frame start) without polluting global RNG state.
+    fork_devices = [dev.index if dev.index is not None else 0] if dev.type == "cuda" else []
+    if noise_recorder is not None:
+        noise_recorder.reset(run_seed)
+
+    with torch.random.fork_rng(devices=fork_devices), torch.no_grad():
+        torch.manual_seed(int(run_seed))
+        if dev.type == "cuda":
+            torch.cuda.manual_seed(int(run_seed))
+        _rollout_gen = torch.Generator(device=dev)
+        _rollout_gen.manual_seed(int(run_seed))
+
+        for k in range(n_seed, U):
             target_frame = int(ctrl_idx[k])
+            if target_frame >= eff_stop:
+                raise ValueError(
+                    f"Refused rollout step at frame {target_frame} >= exclusive stop_frame={eff_stop}."
+                )
             action_src_frame = int(seed_idx[-1]) if control_rule == CONTROL_STATIONARY else target_frame
+            step_idx = k - n_seed + 1
             trace.append(
                 ActionTraceRow(
-                    step_index=k - N_HISTORY + 1,
+                    step_index=step_idx,
                     target_frame=target_frame,
                     anchor_frame=anchor_frame,
                     history_frames=tuple(hist_frames),
@@ -385,6 +676,8 @@ def run_open_loop_rollout(
                     action_raw_22=tuple(float(v) for v in effective_actions_22[k]),
                 )
             )
+            if noise_recorder is not None:
+                noise_recorder.record_infer(step_index=step_idx, ar_step=step_idx - 1)
 
             if failed:
                 statuses.append(STATUS_NONFINITE_LATENT)
@@ -398,7 +691,7 @@ def run_open_loop_rollout(
             actions_6 = torch.cat([a_hist, a_target], dim=1)  # (1, 6, 23)
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_autocast):
                 z_pred = dynamics_step(model, z_hist, actions_6, anchor, anchor_action, noise)
-            z_pred = z_pred.float()  # (1, 8, 32, 32, 32)
+            z_pred = z_pred.float()
 
             if not bool(torch.isfinite(z_pred).all()):
                 failed = True
@@ -422,14 +715,17 @@ def run_open_loop_rollout(
                 pred_frames.append(fr)
                 statuses.append(fr.status)
             else:
-                statuses.append(STATUS_VALID)
+                statuses.append(STATUS_PREDICTED)
 
             z_hist = torch.cat([z_hist[:, 1:], z_pred.unsqueeze(1)], dim=1)
             a_hist = torch.cat([a_hist[:, 1:], a_target], dim=1)
             hist_frames = hist_frames[1:] + [target_frame]
             hist_sources = hist_sources[1:] + ["predicted"]
 
-    method = METHOD_STATIONARY if control_rule == CONTROL_STATIONARY else METHOD_OPEN_LOOP
+    if start_rule == START_RULE_ONE_FRAME:
+        method = METHOD_STATIONARY_ONE_FRAME if control_rule == CONTROL_STATIONARY else METHOD_OPEN_LOOP_ONE_FRAME
+    else:
+        method = METHOD_STATIONARY if control_rule == CONTROL_STATIONARY else METHOD_OPEN_LOOP
     return RolloutResult(
         frame_indices=ctrl_idx.copy(),
         latents=out_latents,
@@ -437,6 +733,10 @@ def run_open_loop_rollout(
         trace=tuple(trace),
         control_rule=control_rule,
         method=method,
+        start_rule=start_rule,
+        stop_frame=eff_stop,
+        run_seed=int(run_seed),
+        generator_reset_before_frame=first_target_frame,
         frames=None if pred_frames is None else tuple(pred_frames),
     )
 
@@ -449,11 +749,12 @@ def run_decoded_persistence(
     decode_fn: DecodeFn,
     pose_kind: str,
     model_T_world: np.ndarray | None = None,
+    stop_frame: int | None = None,
     signed_rgb: bool = False,
     device: str | torch.device = "cpu",
     variant: int = 0,
 ) -> RolloutResult:
-    """Hold the decoded object at state ``s+4`` still across all predicted endpoints ``[s+5, e)``."""
+    """Hold the decoded object at state ``s+4`` still across all predicted endpoints ``[s+5, stop_frame)``."""
     seed_idx = np.asarray(seed_frame_indices, dtype=np.int64)
     ctrl_idx = np.asarray(controller_frame_indices, dtype=np.int64)
     if len(seed_idx) != N_HISTORY or not np.all(np.diff(seed_idx) == 1):
@@ -462,6 +763,9 @@ def run_decoded_persistence(
         ctrl_idx[:N_HISTORY], seed_idx
     ):
         raise ValueError("controller_frame_indices must start with the 5 seed frames and include >= 1 target.")
+    eff_stop = _enforce_exclusive_stop_frame(
+        ctrl_idx, stop_frame=stop_frame, min_first_target=int(seed_idx[-1]) + 1
+    )
 
     z_seed_np = _extract_latent_variant(seed_latents, variant=variant)
     if len(z_seed_np) != N_HISTORY or not np.isfinite(z_seed_np).all():
@@ -491,7 +795,7 @@ def run_decoded_persistence(
         statuses.append(fr.status)
 
     held_src = frames[N_HISTORY - 1]
-    held_status = STATUS_VALID if held_src.is_valid else held_src.status
+    held_status = STATUS_PREDICTED if held_src.is_valid else held_src.status
     for k in range(N_HISTORY, U):
         target_frame = int(ctrl_idx[k])
         frames.append(
@@ -500,6 +804,7 @@ def run_decoded_persistence(
                 status=held_status,
                 raw_count=held_src.raw_count,
                 kept_count=held_src.kept_count,
+                active_count=held_src.active_count,
                 xyz=held_src.xyz.copy(),
                 scale=held_src.scale.copy(),
                 quaternion_wxyz=held_src.quaternion_wxyz.copy(),
@@ -518,6 +823,8 @@ def run_decoded_persistence(
         trace=(),
         control_rule=CONTROL_PERSISTENCE,
         method=METHOD_PERSISTENCE,
+        start_rule=START_RULE_FIVE_FRAME,
+        stop_frame=eff_stop,
         frames=tuple(frames),
     )
 
@@ -554,6 +861,9 @@ def run_true_history_rollout(
     role: str,
     case_id: str = "",
     model_T_world: np.ndarray | None = None,
+    stop_frame: int | None = None,
+    run_seed: int = 0,
+    noise_recorder: HistoryNoiseRecorder | None = None,
     decode_fn: DecodeFn | None = None,
     signed_rgb: bool = False,
     device: str | torch.device | None = None,
@@ -565,6 +875,7 @@ def run_true_history_rollout(
     ending at ``t_target - 1`` (i.e. ``[t_target - 5, ..., t_target - 1]``), the target action
     at ``t_target``, and the fixed reference anchor at ``s``. Observation ``t_target`` is NEVER
     read to predict ``t_target``; it first enters history when predicting ``t_target + 1``.
+    Refuses any request reaching exclusive ``stop_frame``.
     """
     if role != "development_reference":
         raise ValueError(
@@ -581,6 +892,10 @@ def run_true_history_rollout(
         raise ValueError(
             f"reference_frame_indices must be strictly consecutive step 1 with length >= {N_HISTORY + 1}."
         )
+    eff_stop = _enforce_exclusive_stop_frame(
+        ref_idx, stop_frame=stop_frame, min_first_target=int(ref_idx[N_HISTORY - 1]) + 1
+    )
+
     grip = normalize_gripper_array(controller_gripper)
     if len(grip) != len(ref_idx):
         raise ValueError(
@@ -606,6 +921,10 @@ def run_true_history_rollout(
     cached_real: dict[int, torch.Tensor] = {}
 
     def _fetch_real_latent(pos: int) -> torch.Tensor:
+        if int(ref_idx[pos]) >= eff_stop:
+            raise ValueError(
+                f"Refused reference latent read at frame {int(ref_idx[pos])} >= exclusive stop_frame={eff_stop}."
+            )
         if pos not in cached_real:
             raw_z = read_reference_latent(pos)
             z_arr = raw_z.detach().cpu().numpy() if hasattr(raw_z, "detach") else np.asarray(raw_z)
@@ -617,7 +936,6 @@ def run_true_history_rollout(
             cached_real[pos] = torch.from_numpy(z_arr).to(dev)
         return cached_real[pos]
 
-    # Seed with real observations s .. s+4 only.
     for i in range(N_HISTORY):
         zi = _fetch_real_latent(i)
         out_latents[i] = zi.detach().cpu().numpy()
@@ -634,13 +952,24 @@ def run_true_history_rollout(
             )
 
     norm_act_t = torch.from_numpy(norm_act_np).to(dev)
-    anchor = cached_real[0].unsqueeze(0).unsqueeze(0)  # (1, 1, 8, 32, 32, 32)
-    anchor_action = norm_act_t[0:1].unsqueeze(0)  # (1, 1, 23)
+    anchor = cached_real[0].unsqueeze(0).unsqueeze(0)
+    anchor_action = norm_act_t[0:1].unsqueeze(0)
     noise = torch.full((1, N_HISTORY), INFER_HIST_NOISE, device=dev, dtype=torch.float32)
     anchor_frame = int(ref_idx[0])
+    first_target_frame = int(ref_idx[N_HISTORY])
 
     trace: list[ActionTraceRow] = []
-    with torch.no_grad():
+    fork_devices = [dev.index if dev.index is not None else 0] if dev.type == "cuda" else []
+    if noise_recorder is not None:
+        noise_recorder.reset(run_seed)
+
+    with torch.random.fork_rng(devices=fork_devices), torch.no_grad():
+        torch.manual_seed(int(run_seed))
+        if dev.type == "cuda":
+            torch.cuda.manual_seed(int(run_seed))
+        _rollout_gen = torch.Generator(device=dev)
+        _rollout_gen.manual_seed(int(run_seed))
+
         for k in range(N_HISTORY, U):
             target_frame = int(ref_idx[k])
             hist_positions = list(range(k - N_HISTORY, k))
@@ -651,11 +980,12 @@ def run_true_history_rollout(
                     newly_read.append(int(ref_idx[pos]))
                 hist_tensors.append(_fetch_real_latent(pos))
 
-            z_hist = torch.stack(hist_tensors, dim=0).unsqueeze(0)  # (1, 5, 8, 32, 32, 32)
-            actions_6 = norm_act_t[k - N_HISTORY : k + 1].unsqueeze(0)  # (1, 6, 23)
+            z_hist = torch.stack(hist_tensors, dim=0).unsqueeze(0)
+            actions_6 = norm_act_t[k - N_HISTORY : k + 1].unsqueeze(0)
+            step_idx = k - N_HISTORY + 1
             trace.append(
                 ActionTraceRow(
-                    step_index=k - N_HISTORY + 1,
+                    step_index=step_idx,
                     target_frame=target_frame,
                     anchor_frame=anchor_frame,
                     history_frames=tuple(int(ref_idx[p]) for p in hist_positions),
@@ -667,6 +997,8 @@ def run_true_history_rollout(
                     action_raw_22=tuple(float(v) for v in actions_22[k]),
                 )
             )
+            if noise_recorder is not None:
+                noise_recorder.record_infer(step_index=step_idx, ar_step=step_idx - 1)
 
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_autocast):
                 z_pred = dynamics_step(model, z_hist, actions_6, anchor, anchor_action, noise)
@@ -691,7 +1023,7 @@ def run_true_history_rollout(
                 pred_frames.append(fr)
                 statuses.append(fr.status)
             else:
-                statuses.append(STATUS_VALID)
+                statuses.append(STATUS_PREDICTED)
 
     return RolloutResult(
         frame_indices=ref_idx.copy(),
@@ -700,12 +1032,24 @@ def run_true_history_rollout(
         trace=tuple(trace),
         control_rule=CONTROL_TRUE_HISTORY,
         method=METHOD_TRUE_HISTORY,
+        start_rule=START_RULE_FIVE_FRAME,
+        stop_frame=eff_stop,
+        run_seed=int(run_seed),
+        generator_reset_before_frame=first_target_frame,
         frames=None if pred_frames is None else tuple(pred_frames),
     )
 
 
-def load_seed_latent_file(seed_latent_path: Path | str, *, variant: int = 0) -> dict:
-    """Read a 5-frame ``forecast_seed`` latent HDF5 file, rejecting other roles before reads."""
+def load_seed_latent_file(
+    seed_latent_path: Path | str,
+    *,
+    variant: int = 0,
+    start_rule: str = START_RULE_FIVE_FRAME,
+) -> dict:
+    """Read a ``forecast_seed`` latent HDF5 file, rejecting other roles before reads."""
+    if start_rule not in VALID_START_RULES:
+        raise ValueError(f"Unsupported start_rule {start_rule!r}.")
+    expected_len = N_HISTORY if start_rule == START_RULE_FIVE_FRAME else 1
     fp = Path(seed_latent_path)
     with h5py.File(fp, "r") as f:
         if "role" not in f.attrs:
@@ -716,14 +1060,20 @@ def load_seed_latent_file(seed_latent_path: Path | str, *, variant: int = 0) -> 
         if role != "forecast_seed":
             raise ValueError(
                 f"Normal rollout refused role {role!r} in {fp} before reading arrays; "
-                "use a five-frame forecast_seed input."
+                "use a forecast_seed input."
             )
         raw_frame = np.asarray(f["raw_frame"][:], dtype=np.int64)
-        if len(raw_frame) != N_HISTORY:
-            raise ValueError(
-                f"Seed latent file {fp} must contain exactly {N_HISTORY} observations, got {len(raw_frame)}."
-            )
-        z = _extract_latent_variant(f["z"][:], variant=variant)
+        if start_rule == START_RULE_FIVE_FRAME:
+            if len(raw_frame) != expected_len:
+                raise ValueError(
+                    f"Seed latent file {fp} must contain exactly {expected_len} observations, got {len(raw_frame)}."
+                )
+            z = _extract_latent_variant(f["z"][:], variant=variant)
+        else:
+            if len(raw_frame) < 1:
+                raise ValueError(f"Seed latent file {fp} must contain at least 1 observation.")
+            raw_frame = raw_frame[:1]
+            z = _extract_latent_variant(f["z"][:1], variant=variant)
         pose_kind = _decode_attr(f.attrs["pose_kind"])
         uuid = _decode_attr(f.attrs["uuid"]) if "uuid" in f.attrs else fp.stem
         case_id = _decode_attr(f.attrs["case_id"]) if "case_id" in f.attrs else ""
@@ -795,6 +1145,9 @@ def run_true_history_from_file(
     model: SpatialCoarse,
     action_mean: np.ndarray,
     action_std: np.ndarray,
+    stop_frame: int | None = None,
+    run_seed: int = 0,
+    noise_recorder: HistoryNoiseRecorder | None = None,
     decode_fn: DecodeFn | None = None,
     signed_rgb: bool = False,
     device: str | torch.device | None = None,
@@ -829,6 +1182,9 @@ def run_true_history_from_file(
             role=role,
             case_id=case_id,
             model_T_world=model_T_world,
+            stop_frame=stop_frame,
+            run_seed=run_seed,
+            noise_recorder=noise_recorder,
             decode_fn=decode_fn,
             signed_rgb=signed_rgb,
             device=device,
@@ -842,13 +1198,7 @@ def select_final_stage_checkpoint(
     ar_schedule: Sequence[int] = DEFAULT_AR_SCHEDULE,
     ar_schedule_epochs: Sequence[int] = DEFAULT_AR_SCHEDULE_EPOCHS,
 ) -> CheckpointSelectionResult:
-    """Select the lowest fixed-horizon validation loss among eligible final-stage checkpoints.
-
-    Excludes rolling/mixed files (``best.pth``, ``latest.pth``), early-stage epochs prior to
-    the final feedback stage, mismatched validation horizons, empty validation batches, and
-    non-finite losses. Requires identical ``val_population_id`` across eligible checkpoints.
-    Breaks ties by earliest epoch (Section 4.7).
-    """
+    """Select the lowest fixed-horizon validation loss among eligible final-stage checkpoints."""
     if not ar_schedule or len(ar_schedule) != len(ar_schedule_epochs):
         raise ValueError("ar_schedule and ar_schedule_epochs must be non-empty and equal length.")
     final_stage_start = int(ar_schedule_epochs[-2]) if len(ar_schedule_epochs) >= 2 else 0
@@ -964,7 +1314,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", default=None, help="Frozen SpatialCoarse checkpoint (.pth).")
     parser.add_argument("--action-norm", default=None, help="Frozen action_norm_params.npz file.")
-    parser.add_argument("--seed-latents", default=None, help="Five-frame seed latent HDF5 (normal rollout).")
+    parser.add_argument("--seed-latents", default=None, help="Forecast seed latent HDF5 (normal rollout).")
     parser.add_argument("--seed-episode", default=None, help="forecast_seed episode HDF5 for prescribed controls.")
     parser.add_argument(
         "--true-history",
@@ -977,11 +1327,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=[CONTROL_RECORDED, CONTROL_STATIONARY],
         default=CONTROL_RECORDED,
     )
+    parser.add_argument(
+        "--start-rule",
+        choices=sorted(VALID_START_RULES),
+        default=START_RULE_FIVE_FRAME,
+        help="Inference start rule: 'five_real_seed' (default) or labelled inference-only 'one_frame_repeat_5'.",
+    )
+    parser.add_argument(
+        "--stop-frame",
+        type=int,
+        default=None,
+        help="Explicit exclusive stop frame (refuses any rollout frame >= stop-frame).",
+    )
+    parser.add_argument("--seed", type=int, default=0, help="Rollout generator seed reset before the first target step.")
     parser.add_argument("--width", type=int, default=176)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--out-latents", required=True, help="Output HDF5 path for rolled-out latents.")
     parser.add_argument("--out-trace", default=None, help="Optional TSV path for per-step action trace.")
+    parser.add_argument("--out-noise-log", default=None, help="Optional TSV path for recorded history-noise draws.")
     args = parser.parse_args(argv)
 
     amean = astd = None
@@ -989,9 +1353,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         norm = np.load(args.action_norm)
         amean, astd = norm["action_mean"], norm["action_std"]
 
+    recorder = HistoryNoiseRecorder(seed=args.seed, device=args.device) if args.out_noise_log else None
+
     if args.true_history is not None:
         if args.seed_latents is not None or args.seed_episode is not None:
             raise ValueError("--true-history cannot be combined with --seed-latents or --seed-episode.")
+        if args.start_rule != START_RULE_FIVE_FRAME:
+            raise ValueError("--true-history requires start_rule='five_real_seed'.")
         model, mean, std = load_frozen_dynamics(
             args.checkpoint, width=args.width, action_mean=amean, action_std=astd, device=args.device
         )
@@ -1000,14 +1368,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             model=model,
             action_mean=mean,
             action_std=std,
+            stop_frame=args.stop_frame,
+            run_seed=args.seed,
+            noise_recorder=recorder,
             device=args.device,
             bf16=args.bf16,
         )
     else:
         if args.seed_latents is None or args.seed_episode is None:
             raise ValueError("Normal rollout requires --seed-latents and --seed-episode.")
-        seed_lat = load_seed_latent_file(args.seed_latents)
+        seed_lat = load_seed_latent_file(args.seed_latents, start_rule=args.start_rule)
         seed_ctrl = load_seed_controls_file(args.seed_episode)
+        stop_frame = args.stop_frame if args.stop_frame is not None else int(seed_ctrl["metadata"]["end_frame"])
         model, mean, std = load_frozen_dynamics(
             args.checkpoint,
             width=args.width,
@@ -1028,6 +1400,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             action_std=std,
             model_T_world=seed_ctrl["model_T_world"],
             control_rule=args.control_rule,
+            start_rule=args.start_rule,
+            stop_frame=stop_frame,
+            run_seed=args.seed,
+            noise_recorder=recorder,
             device=args.device,
             bf16=args.bf16,
         )
@@ -1044,9 +1420,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         h5.attrs["method"] = result.method
         h5.attrs["control_rule"] = result.control_rule
+        h5.attrs["start_rule"] = result.start_rule
+        h5.attrs["stop_frame"] = int(result.stop_frame) if result.stop_frame is not None else -1
+        h5.attrs["run_seed"] = int(result.run_seed)
+        h5.attrs["generator_reset_before_frame"] = (
+            int(result.generator_reset_before_frame) if result.generator_reset_before_frame is not None else -1
+        )
     if args.out_trace is not None:
         write_action_trace_tsv(args.out_trace, result.trace)
-    print(f"[rollout] method={result.method} frames={len(result.frame_indices)} steps={len(result.trace)} -> {out_h5}")
+    if args.out_noise_log is not None and recorder is not None:
+        recorder.write_tsv(args.out_noise_log)
+    print(
+        f"[rollout] method={result.method} start={result.start_rule} stop={result.stop_frame} "
+        f"frames={len(result.frame_indices)} steps={len(result.trace)} -> {out_h5}"
+    )
     return 0
 
 

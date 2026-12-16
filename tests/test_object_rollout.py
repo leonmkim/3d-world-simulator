@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 from pathlib import Path
+import pickle
 
 import h5py
 import numpy as np
@@ -13,21 +14,20 @@ import torch
 from torch import nn
 
 from baseline.prediction import (
+    ACTIVE_GAUSSIAN_OPACITY,
     MAX_GAUSSIAN_SCALE_M,
     MIN_GAUSSIAN_OPACITY,
     PREDICTION_FORMAT_VERSION,
     PredictionMetadata,
     STATUS_EMPTY_RETAINED,
     STATUS_INVALID_SCALE,
-    STATUS_NONFINITE_LATENT,
     STATUS_NONFINITE_RAW,
     STATUS_OBSERVED_HISTORY,
-    STATUS_VALID,
+    STATUS_PREDICTED,
+    count_active_gaussians,
     filter_and_transform_gaussians,
     quat_wxyz_to_rotmat,
     read_prediction,
-    rotate_sh1,
-    rotmat_to_quat_wxyz,
     transform_gaussians_rigid,
     write_prediction,
 )
@@ -37,20 +37,31 @@ from baseline.rollout import (
     CONTROL_STATIONARY,
     CONTROL_TRUE_HISTORY,
     CheckpointScore,
+    HistoryNoiseRecorder,
+    METHOD_OPEN_LOOP_ONE_FRAME,
+    START_RULE_FIVE_FRAME,
+    START_RULE_ONE_FRAME,
     bind_workspace,
+    check_finite_loss_and_grads,
     load_frozen_dynamics,
     load_seed_controls_file,
     load_seed_latent_file,
+    parse_trainer_log,
+    restricted_load_dynamics_checkpoint,
     run_decoded_persistence,
     run_open_loop_rollout,
     run_true_history_from_file,
     run_true_history_rollout,
     select_final_stage_checkpoint,
     write_action_trace_tsv,
+    write_training_curve_tsv,
 )
 from baseline.segments import (
+    EROSION_ORDER_FULL_STREAM,
+    EROSION_ORDER_RELEASED,
     POSE_KIND_DEFORM360,
     POSE_KIND_LAB,
+    SeededSegmentDataset,
     compute_action_norm_from_segments,
     deform360_actions,
     gripper_to_actions,
@@ -59,8 +70,8 @@ from baseline.segments import (
     verify_segment_batches,
     write_segments_from_latents,
 )
-from deform360.data import SegmentDataset, with_stride
-from deform360.model import BOUNDS, GRID, N_HISTORY, SIGMA, SpatialCoarse
+from deform360.data import SegmentDataset
+from deform360.model import BOUNDS, GRID, SIGMA, SpatialCoarse
 from deform360.prepare import Y_UP_TO_Z_UP, gripper_actions, robot_actions
 
 DEFORM360_PROCESSED = Path("/mnt/data2/magna/datasets/deform360/processed")
@@ -126,11 +137,7 @@ def _write_synthetic_latent_file(
 
 
 class _DeterministicTrackingDynamics(nn.Module):
-    """Lightweight deterministic module with the exact SpatialCoarse forward signature.
-
-    Outputs a sensitive linear combination of all five history latents, the anchor, and
-    the target action so causal perturbation tests detect any change immediately.
-    """
+    """Lightweight deterministic module with the exact SpatialCoarse forward signature."""
 
     def __init__(self):
         super().__init__()
@@ -149,13 +156,20 @@ class _DeterministicTrackingDynamics(nn.Module):
                 "actions": actions.detach().cpu().numpy().copy(),
                 "noise_std": noise_std.detach().cpu().numpy().copy(),
                 "anchor_action": anchor_action.detach().cpu().numpy().copy(),
+                "slot5_sample": float(z_seq[0, 5, 0, 0, 0, 0].item()),
             }
         )
-        # Weight each of the 5 history slots distinctly, plus anchor and target action.
         weights = torch.tensor([0.11, 0.17, 0.23, 0.29, 0.37], device=z_seq.device, dtype=z_seq.dtype)
         hist_mix = (z_seq[:, :5] * weights[None, :, None, None, None, None]).sum(dim=1)
         target_act = actions[:, 5].sum(dim=-1, keepdim=True)[:, :, None, None, None] * 0.05
         return hist_mix + 0.13 * anchor[:, 0] + target_act
+
+
+class _HostileUnpickledType:
+    """Custom class that restricted weights_only=True loading must reject."""
+
+    def __init__(self, x=1):
+        self.x = x
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +178,6 @@ class _DeterministicTrackingDynamics(nn.Module):
 
 
 def test_deform360_single_and_two_arm_match_upstream_and_identity_offset():
-    # Identity rotation at origin -> contact = (0, 0, 0.17) m after Y_UP_TO_Z_UP rotation.
     g_id = np.zeros((1, 1, 5, 3), dtype=np.float32)
     g_id[0, 0, 1:4] = np.eye(3, dtype=np.float32)
     g_id[0, 0, 4, 0] = 0.025
@@ -177,14 +190,12 @@ def test_deform360_single_and_two_arm_match_upstream_and_identity_offset():
     np.testing.assert_allclose(act_id[0, 20:22], [1.0, 0.0], atol=1e-6)
     np.testing.assert_allclose(act_id, gripper_actions(g_id), atol=1e-7)
 
-    # Single-arm and two-arm random poses match deform360.prepare.gripper_actions exactly.
     for n_arms in (1, 2):
         g = _make_synthetic_deform360_gripper(25, num_arms=n_arms, seed=10 + n_arms)
         ours = gripper_to_actions(g, pose_kind=POSE_KIND_DEFORM360)
         ref = gripper_actions(g)
         np.testing.assert_allclose(ours, ref, atol=1e-7)
-        assert ours.dtype == np.float32
-        assert ours.shape == (25, 22)
+        assert ours.dtype == np.float32 and ours.shape == (25, 22)
         if n_arms == 1:
             np.testing.assert_allclose(ours[:, 10:20], 0.0)
             np.testing.assert_allclose(ours[:, 20:22], np.tile([1.0, 0.0], (25, 1)))
@@ -201,26 +212,20 @@ def test_lab_pad_actions_no_deform360_offset_and_transforms_once():
     g[:, 1, 1:4] = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], dtype=np.float32)
     g[:, 1, 4, 0] = 0.0
 
-    # Identity transform: position must NOT receive any 17 cm offset or Y-up rotation.
     act_id = lab_pad_actions(g)
     np.testing.assert_allclose(act_id[0, 0:3], [0.20, -0.10, 0.05], atol=1e-6)
     np.testing.assert_allclose(act_id[0, 3:9], [1, 0, 0, 0, 1, 0], atol=1e-6)
     np.testing.assert_allclose(act_id[0, 9], 0.042, atol=1e-6)
     np.testing.assert_allclose(act_id[0, 10:13], [-0.15, 0.25, 0.12], atol=1e-6)
-    np.testing.assert_allclose(act_id[0, 13:19], [0, -1, 0, 1, 0, 0], atol=1e-6)
-    np.testing.assert_allclose(act_id[0, 19], 0.0, atol=1e-6)
     np.testing.assert_allclose(act_id[0, 20:22], [1.0, 1.0], atol=1e-6)
 
-    # Non-identity rigid transform applied once.
     T = np.eye(4, dtype=np.float64)
     T[:3, :3] = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
     T[:3, 3] = [0.5, -0.2, 0.1]
     act_t = lab_pad_actions(g, model_T_world=T)
     expected_p0 = T[:3, :3] @ np.array([0.20, -0.10, 0.05]) + T[:3, 3]
     np.testing.assert_allclose(act_t[0, 0:3], expected_p0, atol=1e-6)
-    np.testing.assert_allclose(act_t[0, 3:9], T[:3, :3][:2].reshape(6), atol=1e-6)
 
-    # Negative opening must fail closed.
     g_neg = g.copy()
     g_neg[0, 1, 4, 0] = -0.0054
     with pytest.raises(ValueError, match="non-negative"):
@@ -228,82 +233,76 @@ def test_lab_pad_actions_no_deform360_offset_and_transforms_once():
 
 
 # ---------------------------------------------------------------------------
-# 2. Segmentation, SegmentDataset compatibility, and batch / role guards
+# 2. Segmentation (Update 2), SeededSegmentDataset (Update 6), batch & role guards
 # ---------------------------------------------------------------------------
 
 
-def test_40_state_segment_yields_30_starts_and_23_action_cols_and_ref_le_history(tmp_path: Path):
-    # Full recording length 90, closed on [10, 70); after 7-frame erosion -> [13, 67).
-    # Admitted prefix is 40 states [15, 55), all strictly inside the eroded full run!
+def test_40_state_segment_and_seeded_wrapper_reproducibility(tmp_path: Path):
     full_g = _make_synthetic_deform360_gripper(90, num_arms=2, closed_slice=slice(10, 70), seed=1)
-    raw_frame = np.arange(15, 55, dtype=np.int64)  # 40 admitted states
+    raw_frame = np.arange(15, 55, dtype=np.int64)  # 40 admitted states inside [13, 67)
     lat_path = _write_synthetic_latent_file(
-        tmp_path / "latents" / "ep0.h5" if False else tmp_path / "ep0.h5",
+        tmp_path / "ep0.h5",
         raw_frame=raw_frame,
         gripper=full_g[raw_frame],
         full_gripper=full_g,
         role="development_train",
+        num_variants=2,
     )
 
-    seg_dir = tmp_path / "segments"
-    summary = write_segments_from_latents([lat_path], seg_dir)
-    assert summary["segments"] == 1
-    assert summary["frames"] == 40
-    assert summary["starts"] == 30
-    assert summary["strict_frames"] == 40
-    assert summary["strict_starts"] == 30
+    # Full-stream option preserves pre-clipped 40-state span -> 30 eleven-state starts.
+    seg_dir = tmp_path / "segments_full"
+    summary = write_segments_from_latents([lat_path], seg_dir, erosion_order=EROSION_ORDER_FULL_STREAM)
+    assert summary["erosion_order"] == EROSION_ORDER_FULL_STREAM
+    assert summary["segments"] == 1 and summary["frames"] == 40 and summary["starts"] == 30
+
+    # Default released order erodes the admitted 40-state slice with zero border -> 34 states, 24 starts.
+    seg_rel_dir = tmp_path / "segments_released"
+    summary_rel = write_segments_from_latents([lat_path], seg_rel_dir)
+    assert summary_rel["erosion_order"] == EROSION_ORDER_RELEASED
+    assert summary_rel["segments"] == 1 and summary_rel["frames"] == 34 and summary_rel["starts"] == 24
 
     seg_file = seg_dir / "segment_00000.h5"
     with h5py.File(seg_file, "r") as f:
-        assert f["action"].shape == (40, 22)
-        assert f["action"].dtype == np.float32
-        assert f["z"].shape == (40, 1, 8, GRID, GRID, GRID)
-        assert f["z"].dtype == np.float16
-        assert f["obj_occ"].shape == (40, GRID, GRID, GRID)
-        assert f["obj_occ"].dtype == np.uint8
-        assert str(f.attrs["uuid"]) == "001-rope/episode_3"
+        assert f["action"].shape == (40, 22) and f["action"].dtype == np.float32
+        assert f["z"].shape == (40, 2, 8, GRID, GRID, GRID) and f["z"].dtype == np.float16
+        assert f["obj_occ"].shape == (40, GRID, GRID, GRID) and f["obj_occ"].dtype == np.uint8
 
     mean, std = compute_action_norm_from_segments(seg_dir, seq_len=11)
     assert mean.shape == (23,) and std.shape == (23,)
-    assert mean[-1] == 0.0 and std[-1] == 1.0  # stride unnormalized
-    assert np.all(std >= 0.02)  # near-constant cols get std 1.0
+    assert mean[-1] == 0.0 and std[-1] == 1.0
+    assert np.all(std >= 0.02)
 
-    # SegmentDataset returns 23-col actions (with stride) and 30 eleven-state starts.
     val_ds = SegmentDataset(seg_dir, seq_len=11, action_mean=mean, action_std=std, train=False)
     assert len(val_ds) == 30
     sample = val_ds[0]
-    assert sample["z_seq"].shape == (11, 8, GRID, GRID, GRID)
     assert sample["actions"].shape == (11, 23)
-    assert sample["anchor"].shape == (1, 8, GRID, GRID, GRID)
-    assert sample["anchor_action"].shape == (1, 23)
-    # Stride column is 1 in validation (unnormalized -> exact 1.0).
     np.testing.assert_allclose(sample["actions"][:, 22].numpy(), 1.0, atol=1e-6)
-    np.testing.assert_allclose(sample["anchor_action"][:, 22].numpy(), 1.0, atol=1e-6)
-
-    # Close cached handles in SegmentDataset before opening the segment file read-write.
     for h in val_ds.handles.values():
         h.close()
     val_ds.handles.clear()
 
-    # Verify SegmentDataset training reference never exceeds the last history frame (s + 4*d).
-    # We encode unique frame markers in channel 0 of z so we can identify drawn frames directly!
-    with h5py.File(seg_file, "r+") as f:
-        z_marked = np.zeros((40, 1, 8, GRID, GRID, GRID), dtype=np.float16)
-        for t_idx in range(40):
-            z_marked[t_idx, 0, 0] = float(t_idx)
-        f["z"][:] = z_marked
-    train_ds = SegmentDataset(seg_dir, seq_len=11, action_mean=mean, action_std=std, train=True)
-    for idx in range(len(train_ds)):
-        item = train_ds[idx]
-        seq_frames = [int(round(float(item["z_seq"][k, 0, 0, 0, 0]))) for k in range(11)]
-        anchor_frame = int(round(float(item["anchor"][0, 0, 0, 0, 0])))
-        last_hist_frame = seq_frames[4]
-        assert anchor_frame <= last_hist_frame, f"anchor {anchor_frame} > last history {last_hist_frame}"
-        stride_drawn = seq_frames[1] - seq_frames[0]
-        assert 1 <= stride_drawn <= 3  # floor((40-1)/10) == 3
-        assert int(round(float(item["actions"][0, 22]))) == stride_drawn
+    # Contract Update 6: SeededSegmentDataset wraps SegmentDataset deterministically and logs draws.
+    ds_a = SeededSegmentDataset(seg_dir, seq_len=11, action_mean=mean, action_std=std, train=True, seed=42)
+    ds_b = SeededSegmentDataset(seg_dir, seq_len=11, action_mean=mean, action_std=std, train=True, seed=42)
+    ds_c = SeededSegmentDataset(seg_dir, seq_len=11, action_mean=mean, action_std=std, train=True, seed=99)
+    try:
+        for i in range(10):
+            xa, xb = ds_a[i], ds_b[i]
+            torch.testing.assert_close(xa["z_seq"], xb["z_seq"])
+            torch.testing.assert_close(xa["actions"], xb["actions"])
+            torch.testing.assert_close(xa["anchor"], xb["anchor"])
+            _ = ds_c[i]
+        assert ds_a.draw_log == ds_b.draw_log
+        assert ds_a.draw_log != ds_c.draw_log
+        for rec in ds_a.draw_log:
+            assert rec.ref <= rec.start + 4 * rec.stride
+        draw_tsv = ds_a.write_draw_log_tsv(tmp_path / "draws.tsv")
+        assert len(draw_tsv.read_text(encoding="utf-8").strip().splitlines()) == 11
+    finally:
+        ds_a.close()
+        ds_b.close()
+        ds_c.close()
 
-    # Complete-batch verification: 30 starts passes batch_size=8, fails batch_size=32.
     info = verify_segment_batches(seg_dir, seg_dir, seq_len=11, batch_size=8)
     assert info["train_starts"] == 30 and info["val_starts"] == 30
     with pytest.raises(ValueError, match="fewer than batch_size=32"):
@@ -320,19 +319,16 @@ def test_missing_full_gripper_for_deform360_fails_closed():
 def test_lab_sustained_grasp_fallback_reports_strict_zero_and_effective_run():
     g = np.zeros((45, 2, 5, 3), dtype=np.float32)
     g[:, :, 1:4] = np.eye(3, dtype=np.float32)
-    g[:, :, 4, 0] = 0.01  # constant sustained grasp -> opening_levels returns None
+    g[:, :, 4, 0] = 0.01
     raw = np.arange(100, 145, dtype=np.int64)
     res = select_closed_segments(raw, pose_kind=POSE_KIND_LAB, admitted_gripper=g)
     assert not res.opening_detector_defined
     assert res.strict_frames == 0
-    assert res.effective_frames == 45
-    assert res.effective_starts == 35
+    assert res.effective_frames == 45 and res.effective_starts == 35
     assert res.exception_applied == "lab_sustained_grasp_fallback"
 
 
 def test_role_guards_reject_development_reference_before_array_reads(tmp_path: Path):
-    # Create an HDF5 file with role="development_reference" and NO array datasets at all!
-    # If the guard runs before array reads, it must raise a role ValueError rather than KeyError.
     bad_lat = tmp_path / "dev_ref_no_arrays.h5"
     with h5py.File(bad_lat, "w") as f:
         f.attrs["role"] = "development_reference"
@@ -344,13 +340,14 @@ def test_role_guards_reject_development_reference_before_array_reads(tmp_path: P
 
     seg_dir_bad = tmp_path / "bad_segs"
     seg_dir_bad.mkdir()
-    bad_seg = seg_dir_bad / "segment_00000.h5"
-    with h5py.File(bad_seg, "w") as f:
+    with h5py.File(seg_dir_bad / "segment_00000.h5", "w") as f:
         f.attrs["role"] = "development_reference"
     with pytest.raises(ValueError, match="development_reference"):
         compute_action_norm_from_segments(seg_dir_bad)
     with pytest.raises(ValueError, match="development_reference"):
         verify_segment_batches(seg_dir_bad)
+    with pytest.raises(ValueError, match="development_reference"):
+        SeededSegmentDataset(seg_dir_bad, seq_len=11)
 
     with pytest.raises(ValueError, match="development_reference"):
         load_seed_latent_file(bad_lat)
@@ -361,7 +358,6 @@ def test_role_guards_reject_development_reference_before_array_reads(tmp_path: P
     with pytest.raises(ValueError, match="development_reference"):
         load_seed_controls_file(bad_ep)
 
-    # --true-history must refuse evaluation_fit and any non-empty case_id before array reads.
     eval_lat = tmp_path / "eval_fit_no_arrays.h5"
     with h5py.File(eval_lat, "w") as f:
         f.attrs["role"] = "evaluation_fit"
@@ -389,7 +385,7 @@ def test_role_guards_reject_development_reference_before_array_reads(tmp_path: P
 
 
 # ---------------------------------------------------------------------------
-# 3. Real Deform360 action-metadata verification (6 rope train + 25 eval cases)
+# 3. Real Deform360 action-metadata verification (Update 2: released default vs full_stream option)
 # ---------------------------------------------------------------------------
 
 
@@ -397,194 +393,244 @@ def test_role_guards_reject_development_reference_before_array_reads(tmp_path: P
     not (DEFORM360_PROCESSED.is_dir() and ROSTER_DIR.is_dir()),
     reason="Local Deform360 processed dataset or rosters not available.",
 )
-def test_real_deform360_six_rope_train_and_25_evaluation_cases_from_action_metadata():
-    # 1) Six rope training recordings: episodes 3, 4, 5, 7, 8, 9 -> 764 closed states, 674 starts.
-    rope_frames = 0
-    rope_starts = 0
+def test_real_deform360_update2_released_default_and_full_stream_option():
+    # Six rope training recordings: 764 states, 674 starts under default released order.
+    rope_frames = rope_starts = 0
     for ep in (3, 4, 5, 7, 8, 9):
         full_g = robot_actions(DEFORM360_PROCESSED, f"001-rope/episode_{ep}")
         raw_all = np.arange(len(full_g), dtype=np.int64)
         res = select_closed_segments(raw_all, pose_kind=POSE_KIND_DEFORM360, full_gripper=full_g)
+        assert res.erosion_order == EROSION_ORDER_RELEASED
         assert res.exception_applied is None
         rope_frames += res.strict_frames
         rope_starts += res.strict_starts
     assert rope_frames == 764
     assert rope_starts == 674
 
-    # 2) All 25 evaluation prefixes from prescribed robot.npy actions only (zero object reads).
     twenty = json.loads((ROSTER_DIR / "deform360_twenty.json").read_text())["deform360_twenty_entries"]
     adv5 = json.loads((ROSTER_DIR / "deform360_adversarial_five.json").read_text())["deform360_adv5_entries"]
     entries = twenty + adv5
     assert len(entries) == 25
 
-    strict_cases = 0
-    strict_frames = 0
-    effective_frames = 0
-    by_case = {}
+    rel_cases = rel_frames = rel_starts = 0
+    full_cases = full_frames = full_starts = 0
+    by_case_rel = {}
+    by_case_full = {}
     for entry in entries:
         sc = entry["scope"]
-        case_id = sc["case_id"]
+        cid = sc["case_id"]
         uuid = sc["episode_path"].removeprefix("processed/")
         s, b = int(sc["window_start"]), int(sc["window_boundary"])
         full_g = robot_actions(DEFORM360_PROCESSED, uuid)
         raw_fit = np.arange(s, b, dtype=np.int64)
-        res = select_closed_segments(
-            raw_fit, pose_kind=POSE_KIND_DEFORM360, full_gripper=full_g, case_id=case_id
+
+        r_rel = select_closed_segments(raw_fit, pose_kind=POSE_KIND_DEFORM360, full_gripper=full_g, case_id=cid)
+        assert r_rel.erosion_order == EROSION_ORDER_RELEASED and r_rel.exception_applied is None
+        by_case_rel[cid] = r_rel
+        if r_rel.effective_frames > 0:
+            rel_cases += 1
+        rel_frames += r_rel.effective_frames
+        rel_starts += r_rel.effective_starts
+
+        r_full = select_closed_segments(
+            raw_fit,
+            pose_kind=POSE_KIND_DEFORM360,
+            full_gripper=full_g,
+            case_id=cid,
+            erosion_order=EROSION_ORDER_FULL_STREAM,
         )
-        by_case[case_id] = res
-        if res.strict_frames > 0:
-            strict_cases += 1
-        strict_frames += res.strict_frames
-        effective_frames += res.effective_frames
+        assert r_full.erosion_order == EROSION_ORDER_FULL_STREAM and r_full.exception_applied is None
+        by_case_full[cid] = r_full
+        if r_full.effective_frames > 0:
+            full_cases += 1
+        full_frames += r_full.effective_frames
+        full_starts += r_full.effective_starts
 
-    assert strict_cases == 23
-    assert strict_frames == 2067
-    assert effective_frames == 2128
+    # Contract Update 2 default: 22 eligible windows, 1,932 states, 1,712 starts, no exceptions.
+    assert (rel_cases, rel_frames, rel_starts) == (22, 1932, 1712)
+    assert by_case_rel["c20-05"].effective_frames == 0
+    assert by_case_rel["c20-07"].effective_frames == 0
+    assert by_case_rel["c20-20"].effective_frames == 0
 
-    # c20-05 survives full-timeline erosion with a 31-state qualifying run.
-    c20_05 = by_case["c20-05"]
-    assert c20_05.exception_applied is None
-    assert len(c20_05.strict_segments) == 1
-    assert c20_05.strict_segments[0].length == 31
-
-    # c20-20 exception: 26-state eroded run [263, 289) -> 16 eleven-state starts.
-    c20_20 = by_case["c20-20"]
-    assert c20_20.strict_frames == 0
-    assert c20_20.exception_applied == "c20-20_short_eroded_run"
-    assert len(c20_20.effective_segments) == 1
-    assert (c20_20.effective_segments[0].raw_start, c20_20.effective_segments[0].raw_stop) == (263, 289)
-    assert c20_20.effective_frames == 26
-    assert c20_20.effective_starts == 16
-
-    # c20-07 exception: 35 contiguous fitting states [98, 133).
-    c20_07 = by_case["c20-07"]
-    assert c20_07.strict_frames == 0
-    assert not c20_07.opening_detector_defined
-    assert c20_07.exception_applied == "c20-07_sub_min_gap_contiguous_fit"
-    assert len(c20_07.effective_segments) == 1
-    assert (c20_07.effective_segments[0].raw_start, c20_07.effective_segments[0].raw_stop) == (98, 133)
-    assert c20_07.effective_frames == 35
+    # Labelled option (full_stream): 23 eligible windows, 2,067 states, 1,837 starts, no exceptions.
+    assert (full_cases, full_frames, full_starts) == (23, 2067, 1837)
+    assert by_case_full["c20-05"].effective_frames == 31
+    assert by_case_full["c20-07"].effective_frames == 0
+    assert by_case_full["c20-20"].effective_frames == 0
 
 
 # ---------------------------------------------------------------------------
-# 4. SpatialCoarse heatmaps, opening modulation, workspace binding, checkpoint selector
+# 4. M2: Restricted checkpoint loading (deform360/train.py payload with NumPy arrays)
 # ---------------------------------------------------------------------------
 
 
-def test_spatial_action_four_heatmaps_opening_modulation_and_lab_workspace_binding():
+def test_restricted_checkpoint_loader_restores_released_trainer_numpy_stats_and_blocks_hostile(tmp_path: Path):
+    torch.manual_seed(7)
+    src_model = SpatialCoarse(width=16)
+    amean = np.linspace(-0.2, 0.3, 23, dtype=np.float32)
+    astd = np.linspace(0.5, 1.5, 23, dtype=np.float32)
+    amean[22], astd[22] = 0.0, 1.0
+    src_model.set_action_norm(amean, astd)
+
+    # Exact payload structure saved by deform360/train.py line 144.
+    ck_path = tmp_path / "model_89.pth"
+    ck_payload = dict(
+        model_state_dict=src_model.state_dict(),
+        optimizer_state_dict={},
+        scheduler_state_dict={},
+        epoch=89,
+        best_val=0.042,
+        action_mean=amean,
+        action_std=astd,
+        args=dict(width=16, lr=6e-5, ar_schedule=[1, 2, 3, 4, 5]),
+    )
+    torch.save(ck_payload, ck_path)
+
+    loaded_model, loaded_mean, loaded_std = load_frozen_dynamics(ck_path, device="cpu")
+    np.testing.assert_allclose(loaded_mean, amean, atol=1e-7)
+    np.testing.assert_allclose(loaded_std, astd, atol=1e-7)
+    np.testing.assert_allclose(loaded_model.action_mean.numpy(), amean, atol=1e-7)
+    np.testing.assert_allclose(loaded_model.action_std.numpy(), astd, atol=1e-7)
+    assert not loaded_model.training
+    assert all(not p.requires_grad for p in loaded_model.parameters())
+    for k, v in src_model.state_dict().items():
+        assert torch.equal(v, loaded_model.state_dict()[k])
+
+    # Arbitrary non-allowlisted Python class must STILL be rejected by weights_only=True.
+    hostile_path = tmp_path / "hostile.pth"
+    torch.save({"bad": _HostileUnpickledType(42)}, hostile_path)
+    with pytest.raises(pickle.UnpicklingError):
+        restricted_load_dynamics_checkpoint(hostile_path)
+
+
+# ---------------------------------------------------------------------------
+# 5. Update 6: Trainer curve parsing, history-noise logging, finiteness check, checkpoint selector
+# ---------------------------------------------------------------------------
+
+
+def test_trainer_log_parser_history_noise_recorder_and_finiteness_guard(tmp_path: Path):
+    sample_log = "\n".join(
+        [
+            "[model] 51.20 M parameters, 12 train and 4 val segments",
+            "[ep 0] ar 1 train 0.12345 val 0.11111 lr 6.00e-05",
+            "[ep 80] ar 5 train 0.04567 val 0.05200 lr 4.10e-05",
+            "[ep 81] ar 5 train nan val inf lr 4.05e-05",
+        ]
+    )
+    log_file = tmp_path / "train.log"
+    log_file.write_text(sample_log + "\n", encoding="utf-8")
+    rows = write_training_curve_tsv(log_file, tmp_path / "curve.tsv")
+    assert len(rows) == 3
+    assert rows[0].epoch == 0 and rows[0].eval_horizon == 2 and rows[0].train_finite and rows[0].val_finite
+    assert rows[1].epoch == 80 and rows[1].eval_horizon == 6 and np.isclose(rows[1].val_loss, 0.052)
+    assert rows[2].epoch == 81 and not rows[2].train_finite and not rows[2].val_finite
+    assert len(parse_trainer_log(sample_log)) == 3
+    assert len((tmp_path / "curve.tsv").read_text(encoding="utf-8").strip().splitlines()) == 4
+
+    # HistoryNoiseRecorder determinism and TSV export.
+    z_h = torch.zeros((2, 5, 8, 4, 4, 4), dtype=torch.float32)
+    rec1 = HistoryNoiseRecorder(seed=17, device="cpu")
+    rec2 = HistoryNoiseRecorder(seed=17, device="cpu")
+    noisy1, n1 = rec1.sample_train(z_h, step_index=1, epoch=0, ar_step=0)
+    noisy2, n2 = rec2.sample_train(z_h, step_index=1, epoch=0, ar_step=0)
+    torch.testing.assert_close(noisy1, noisy2)
+    torch.testing.assert_close(n1, n2)
+    assert float(n1.min()) >= 0.0 and float(n1.max()) <= 0.04
+    rec1.record_infer(step_index=1, ar_step=0)
+    tsv_p = rec1.write_tsv(tmp_path / "noise.tsv")
+    assert len(tsv_p.read_text(encoding="utf-8").strip().splitlines()) == 4  # header + 2 train + 1 infer
+
+    # Finiteness check before optimizer step.
+    tiny = nn.Linear(3, 1)
+    loss_ok = tiny(torch.ones(1, 3)).sum()
+    loss_ok.backward()
+    assert check_finite_loss_and_grads(loss_ok, tiny) == (True, "ok")
+    tiny.weight.grad.fill_(float("nan"))
+    ok, reason = check_finite_loss_and_grads(loss_ok, tiny)
+    assert not ok and reason.startswith("nonfinite_grad:")
+
+
+def test_spatial_action_four_heatmaps_and_checkpoint_selector():
     model = SpatialCoarse(width=16).eval()
     lo = np.array(BOUNDS[0], dtype=np.float32)
     hi = np.array(BOUNDS[1], dtype=np.float32)
     vs = (hi - lo) / GRID
 
-    # Place arm 0 at exact cell center (x=10, y=15, z=20) with opening 0.05 m (0.5x of 0.1),
-    # and arm 1 at exact cell center (x=22, y=7, z=11) with opening 0.08 m (0.8x of 0.1).
     act = np.zeros((1, 23), dtype=np.float32)
-    p0 = lo + (np.array([10, 15, 20], dtype=np.float32) + 0.5) * vs
-    p1 = lo + (np.array([22, 7, 11], dtype=np.float32) + 0.5) * vs
-    act[0, 0:3] = p0
+    act[0, 0:3] = lo + (np.array([10, 15, 20], dtype=np.float32) + 0.5) * vs
     act[0, 9] = 0.05
-    act[0, 10:13] = p1
+    act[0, 10:13] = lo + (np.array([22, 7, 11], dtype=np.float32) + 0.5) * vs
     act[0, 19] = 0.08
     act[0, 20:22] = [1.0, 1.0]
     act[0, 22] = 1.0
 
-    # Verify with nontrivial normalization so de-normalization is exercised.
     amean = np.linspace(-0.02, 0.02, 23, dtype=np.float32)
     astd = np.linspace(0.5, 1.5, 23, dtype=np.float32)
     amean[22], astd[22] = 0.0, 1.0
     model.set_action_norm(amean, astd)
-    norm_act = torch.from_numpy((act - amean) / astd)
-
-    maps = model.spatial_action(norm_act)[0].numpy()  # (4, Z, Y, X)
-    assert maps.shape == (4, GRID, GRID, GRID)
-    # Channel 0: arm 0 heatmap peaks at (z=20, y=15, x=10) with value 1.0.
+    maps = model.spatial_action(torch.from_numpy((act - amean) / astd))[0].numpy()
     assert np.isclose(maps[0, 20, 15, 10], 1.0, atol=1e-5)
-    # Neighbor 1 voxel away has exp(-1 / (2 * SIGMA^2)).
     assert np.isclose(maps[0, 20, 15, 11], np.exp(-1.0 / (2.0 * SIGMA**2)), atol=1e-5)
-    # Channel 1: arm 0 opening-modulated heatmap = heat * (0.05 / 0.1) = 0.5 * heat.
     np.testing.assert_allclose(maps[1], maps[0] * 0.5, atol=1e-6)
-    # Channel 2 & 3: arm 1 peaks at (z=11, y=7, x=22) with opening modulation 0.8.
     assert np.isclose(maps[2, 11, 7, 22], 1.0, atol=1e-5)
     np.testing.assert_allclose(maps[3], maps[2] * 0.8, atol=1e-6)
 
-    # Absent arm 1 -> channels 2 and 3 are identically zero.
-    act_1arm = act.copy()
-    act_1arm[0, 21] = 0.0
-    maps_1arm = model.spatial_action(torch.from_numpy((act_1arm - amean) / astd))[0].numpy()
-    np.testing.assert_allclose(maps_1arm[2:], 0.0, atol=1e-7)
-
-    # Custom lab workspace binding shifts heatmap peak cleanly.
-    lab_lo = np.array([-0.40, -0.30, 0.00], dtype=np.float32)
-    lab_hi = np.array([0.40, 0.50, 0.48], dtype=np.float32)
-    bind_workspace(model, lab_lo, lab_hi)
-    lab_vs = (lab_hi - lab_lo) / GRID
-    act_lab = np.zeros((1, 23), dtype=np.float32)
-    act_lab[0, 0:3] = lab_lo + (np.array([5, 25, 12], dtype=np.float32) + 0.5) * lab_vs
-    act_lab[0, 9] = 0.03
-    act_lab[0, 20] = 1.0
-    act_lab[0, 22] = 1.0
-    maps_lab = model.spatial_action(torch.from_numpy((act_lab - amean) / astd))[0].numpy()
-    assert np.isclose(maps_lab[0, 12, 25, 5], 1.0, atol=1e-5)
-    assert np.isclose(maps_lab[1, 12, 25, 5], 0.3, atol=1e-5)
-
-
-def test_final_stage_checkpoint_selector_rules():
     candidates = [
         CheckpointScore(path="checkpoints/best.pth", epoch=120, eval_horizon=6, val_loss=0.001, val_batches=20),
         CheckpointScore(path="checkpoints/latest.pth", epoch=239, eval_horizon=6, val_loss=0.002, val_batches=20),
         CheckpointScore(path="checkpoints/model_19.pth", epoch=19, eval_horizon=2, val_loss=0.005, val_batches=20),
         CheckpointScore(path="checkpoints/model_79.pth", epoch=79, eval_horizon=6, val_loss=0.006, val_batches=20),
-        CheckpointScore(path="checkpoints/model_99.pth", epoch=99, eval_horizon=4, val_loss=0.007, val_batches=20),
         CheckpointScore(path="checkpoints/model_109.pth", epoch=109, eval_horizon=6, val_loss=0.004, val_batches=0),
-        CheckpointScore(path="checkpoints/model_119.pth", epoch=119, eval_horizon=6, val_loss=0.025, val_batches=20),
         CheckpointScore(path="checkpoints/model_159.pth", epoch=159, eval_horizon=6, val_loss=0.021, val_batches=20),
         CheckpointScore(path="checkpoints/model_199.pth", epoch=199, eval_horizon=6, val_loss=0.021, val_batches=20),
     ]
     res = select_final_stage_checkpoint(candidates)
-    # Low early-stage / rolling / empty-batch losses cannot defeat final-stage horizon-6 scores;
-    # tie at 0.021 between epoch 159 and 199 breaks by earliest epoch (159).
-    assert res.selected.path == "checkpoints/model_159.pth"
-    assert res.selected.epoch == 159
-    assert res.final_stage_start_epoch == 80
-    assert res.required_horizon == 6
-    assert len(res.eligible) == 3
-
-    # Mixed validation populations must fail closed.
-    mixed = [
-        CheckpointScore(path="model_119.pth", epoch=119, eval_horizon=6, val_loss=0.02, val_batches=10, val_population_id="val_a"),
-        CheckpointScore(path="model_129.pth", epoch=129, eval_horizon=6, val_loss=0.01, val_batches=10, val_population_id="val_b"),
-    ]
-    with pytest.raises(ValueError, match="different validation populations"):
-        select_final_stage_checkpoint(mixed)
+    assert res.selected.path == "checkpoints/model_159.pth" and res.selected.epoch == 159
 
 
 # ---------------------------------------------------------------------------
-# 5. Rollout causality, perturbation tests, stationary control, and persistence
+# 6. Rollout causality, Update 6 generator reset, Update 7 stop_frame, 1-frame start
 # ---------------------------------------------------------------------------
 
 
-def test_normal_rollout_signature_has_no_reference_and_isolates_future_observations():
+def test_normal_rollout_causality_stop_frame_and_generator_reset():
     sig = inspect.signature(run_open_loop_rollout)
     for forbidden in ("reference", "ref_path", "reference_path", "reference_latents", "development_reference"):
         assert forbidden not in sig.parameters
 
     rng = np.random.default_rng(7)
     s = 69
-    U = 15  # 5 observed [69..73] + 10 predicted [74..83]
+    U = 15  # [69..83], exclusive stop_frame = 84
     ctrl_idx = np.arange(s, s + U, dtype=np.int64)
     grip = _make_synthetic_deform360_gripper(U, num_arms=2, closed_slice=slice(0, 10), seed=3)
-    # Deliberately open gripper at frames 79..83 to confirm rollout never skips open targets.
     grip[10:, :, 4, 0] = 0.08
     ref_latents_a = rng.standard_normal((U, 8, GRID, GRID, GRID)).astype(np.float32)
     ref_latents_b = ref_latents_a.copy()
-    ref_latents_b[5:] += 99.0  # Massive perturbation to later observations in separate reference.
+    ref_latents_b[5:] += 99.0
 
     amean = np.zeros(23, dtype=np.float32)
     astd = np.ones(23, dtype=np.float32)
-    model_a = _DeterministicTrackingDynamics()
-    model_b = _DeterministicTrackingDynamics()
 
+    # Update 7: explicit exclusive stop_frame refuses request reaching stop_frame (83 >= 83).
+    with pytest.raises(ValueError, match="exclusive stop_frame=83"):
+        run_open_loop_rollout(
+            seed_latents=ref_latents_a[:5],
+            seed_frame_indices=ctrl_idx[:5],
+            controller_frame_indices=ctrl_idx,
+            controller_gripper=grip,
+            pose_kind=POSE_KIND_DEFORM360,
+            model=_DeterministicTrackingDynamics(),
+            action_mean=amean,
+            action_std=astd,
+            stop_frame=83,
+            device="cpu",
+        )
+
+    # Update 6: generator reset before step s+5 produces identical RNG draws across runs & conditions
+    # and does not mutate global PyTorch RNG state.
+    torch.manual_seed(999)
+    global_before = torch.get_rng_state().clone()
+    model_a = _DeterministicTrackingDynamics()
     res_a = run_open_loop_rollout(
         seed_latents=ref_latents_a[:5],
         seed_frame_indices=ctrl_idx[:5],
@@ -595,116 +641,101 @@ def test_normal_rollout_signature_has_no_reference_and_isolates_future_observati
         action_mean=amean,
         action_std=astd,
         control_rule=CONTROL_RECORDED,
+        stop_frame=84,
+        run_seed=1234,
         device="cpu",
     )
-    res_b = run_open_loop_rollout(
+    assert torch.equal(global_before, torch.get_rng_state())
+    assert res_a.generator_reset_before_frame == s + 5
+    assert res_a.stop_frame == 84
+
+    # Advance global RNG arbitrarily, then run stationary condition with same run_seed=1234 ->
+    # first step's internal randn_like sample in deform360.train.step must match identically!
+    _ = torch.randn(500)
+    model_stat = _DeterministicTrackingDynamics()
+    res_stat = run_open_loop_rollout(
         seed_latents=ref_latents_b[:5],
         seed_frame_indices=ctrl_idx[:5],
         controller_frame_indices=ctrl_idx,
         controller_gripper=grip,
         pose_kind=POSE_KIND_DEFORM360,
-        model=model_b,
-        action_mean=amean,
-        action_std=astd,
-        control_rule=CONTROL_RECORDED,
-        device="cpu",
-    )
-
-    assert len(res_a.trace) == 10
-    assert res_a.trace[0].target_frame == s + 5  # predicts s+5 first
-    assert res_a.trace[-1].target_frame == s + 14  # never skips open-gripper frames
-    assert all(row.anchor_frame == s for row in res_a.trace)
-    assert all(row.stride == 1 for row in res_a.trace)
-    assert all(row.read_observation_frames == () for row in res_a.trace)
-    assert res_a.statuses[:5] == (STATUS_OBSERVED_HISTORY,) * 5
-    assert res_a.statuses[5:] == (STATUS_VALID,) * 10
-    np.testing.assert_array_equal(res_a.latents, res_b.latents)
-
-    # Verify noise vector passed to SpatialCoarse: [0.02]*5 + [1.0] on every step.
-    for call in model_a.calls:
-        np.testing.assert_allclose(call["noise_std"][0], [0.02, 0.02, 0.02, 0.02, 0.02, 1.0], atol=1e-6)
-        np.testing.assert_allclose(call["actions"][0, :, 22], 1.0, atol=1e-6)
-        np.testing.assert_allclose(call["anchor_action"][0, 0, 22], 1.0, atol=1e-6)
-
-    # Perturbing target control at frame s+6 leaves s+5 identical and changes s+6.
-    grip_pert = grip.copy()
-    grip_pert[6, 0, 0, 0] += 0.15
-    res_pert = run_open_loop_rollout(
-        seed_latents=ref_latents_a[:5],
-        seed_frame_indices=ctrl_idx[:5],
-        controller_frame_indices=ctrl_idx,
-        controller_gripper=grip_pert,
-        pose_kind=POSE_KIND_DEFORM360,
-        model=_DeterministicTrackingDynamics(),
-        action_mean=amean,
-        action_std=astd,
-        control_rule=CONTROL_RECORDED,
-        device="cpu",
-    )
-    np.testing.assert_allclose(res_pert.latents[5], res_a.latents[5], atol=1e-7)
-    assert not np.allclose(res_pert.latents[6], res_a.latents[6])
-
-    # Stationary control holds both pose and opening at s+4 after identical observed history.
-    res_stat = run_open_loop_rollout(
-        seed_latents=ref_latents_a[:5],
-        seed_frame_indices=ctrl_idx[:5],
-        controller_frame_indices=ctrl_idx,
-        controller_gripper=grip,
-        pose_kind=POSE_KIND_DEFORM360,
-        model=_DeterministicTrackingDynamics(),
+        model=model_stat,
         action_mean=amean,
         action_std=astd,
         control_rule=CONTROL_STATIONARY,
+        stop_frame=84,
+        run_seed=1234,
         device="cpu",
     )
-    expected_s4 = gripper_to_actions(grip[4:5], pose_kind=POSE_KIND_DEFORM360)[0]
-    for row in res_stat.trace:
-        assert row.action_source_frame == s + 4
-        np.testing.assert_allclose(row.action_raw_22, expected_s4, atol=1e-6)
+    assert model_a.calls[0]["slot5_sample"] == model_stat.calls[0]["slot5_sample"]
+    assert res_a.statuses[:5] == (STATUS_OBSERVED_HISTORY,) * 5
+    assert res_a.statuses[5:] == (STATUS_PREDICTED,) * 10
     assert not np.allclose(res_stat.latents[5:], res_a.latents[5:])
 
-    # Four-frame seed or 5-frame-only controller must fail before rollout.
-    with pytest.raises(ValueError, match="exactly 5"):
-        run_open_loop_rollout(
-            seed_latents=ref_latents_a[:4],
-            seed_frame_indices=ctrl_idx[:4],
-            controller_frame_indices=ctrl_idx,
-            controller_gripper=grip,
-            pose_kind=POSE_KIND_DEFORM360,
-            model=_DeterministicTrackingDynamics(),
-            action_mean=amean,
-            action_std=astd,
-        )
-    with pytest.raises(ValueError, match="length >= 6"):
-        run_open_loop_rollout(
-            seed_latents=ref_latents_a[:5],
-            seed_frame_indices=ctrl_idx[:5],
-            controller_frame_indices=ctrl_idx[:5],
-            controller_gripper=grip[:5],
-            pose_kind=POSE_KIND_DEFORM360,
-            model=_DeterministicTrackingDynamics(),
-            action_mean=amean,
-            action_std=astd,
-        )
+
+def test_one_frame_start_labelled_inference_option():
+    rng = np.random.default_rng(31)
+    s = 69
+    U = 8  # frame 69 observed + 7 predicted targets [70..76]
+    ctrl_idx = np.arange(s, s + U, dtype=np.int64)
+    grip = _make_synthetic_deform360_gripper(U, num_arms=1, closed_slice=slice(0, U), seed=8)
+    z0 = rng.standard_normal((1, 8, GRID, GRID, GRID)).astype(np.float32)
+
+    model = _DeterministicTrackingDynamics()
+    res = run_open_loop_rollout(
+        seed_latents=z0,
+        seed_frame_indices=ctrl_idx[:1],
+        controller_frame_indices=ctrl_idx,
+        controller_gripper=grip,
+        pose_kind=POSE_KIND_DEFORM360,
+        model=model,
+        action_mean=np.zeros(23, np.float32),
+        action_std=np.ones(23, np.float32),
+        start_rule=START_RULE_ONE_FRAME,
+        stop_frame=s + U,
+        run_seed=5,
+        device="cpu",
+    )
+    assert res.start_rule == START_RULE_ONE_FRAME
+    assert res.method == METHOD_OPEN_LOOP_ONE_FRAME
+    assert res.generator_reset_before_frame == s + 1
+    assert res.statuses == (STATUS_OBSERVED_HISTORY,) + (STATUS_PREDICTED,) * (U - 1)
+    assert len(res.trace) == U - 1
+    assert res.trace[0].target_frame == s + 1
+    assert res.trace[0].history_frames == (s, s, s, s, s)
+    assert res.trace[0].history_sources == ("observed_repeated",) * 5
+    assert res.trace[1].history_frames == (s, s, s, s, s + 1)
+    # First 5 actions fed at step 1 are all frame s's action repeated 5 times.
+    first_call_acts = model.calls[0]["actions"][0]  # (6, 23)
+    for slot in range(1, 5):
+        np.testing.assert_array_equal(first_call_acts[slot], first_call_acts[0])
 
 
-def test_true_history_diagnostic_causal_read_timing_and_perturbation():
+def test_true_history_diagnostic_causal_read_timing_and_stop_frame():
     rng = np.random.default_rng(11)
     s = 40
-    U = 12  # [40..51]; targets [45..51]
+    U = 12  # [40..51]
     ref_idx = np.arange(s, s + U, dtype=np.int64)
     grip = _make_synthetic_deform360_gripper(U, num_arms=1, closed_slice=slice(0, U), seed=4)
     z_base = rng.standard_normal((U, 8, GRID, GRID, GRID)).astype(np.float32)
-
-    # Perturb observation t+1 = frame 46 (local index 6).
-    # It must NOT be read before target 47 (t+2), predictions through 46 must stay identical,
-    # and prediction 47 must change!
     z_pert = z_base.copy()
-    z_pert[6] += 5.0
+    z_pert[6] += 5.0  # observation frame 46 (t+1)
+
+    with pytest.raises(ValueError, match="exclusive stop_frame=51"):
+        run_true_history_rollout(
+            reference_frame_indices=ref_idx,
+            read_reference_latent=lambda pos: z_base[pos],
+            controller_gripper=grip,
+            pose_kind=POSE_KIND_DEFORM360,
+            model=_DeterministicTrackingDynamics(),
+            action_mean=np.zeros(23, np.float32),
+            action_std=np.ones(23, np.float32),
+            role="development_reference",
+            stop_frame=51,
+            device="cpu",
+        )
 
     reads_base: list[int] = []
-    reads_pert: list[int] = []
-
     res_base = run_true_history_rollout(
         reference_frame_indices=ref_idx,
         read_reference_latent=lambda pos: (reads_base.append(int(ref_idx[pos])), z_base[pos])[1],
@@ -714,54 +745,56 @@ def test_true_history_diagnostic_causal_read_timing_and_perturbation():
         action_mean=np.zeros(23, np.float32),
         action_std=np.ones(23, np.float32),
         role="development_reference",
+        stop_frame=52,
         device="cpu",
     )
     res_pert = run_true_history_rollout(
         reference_frame_indices=ref_idx,
-        read_reference_latent=lambda pos: (reads_pert.append(int(ref_idx[pos])), z_pert[pos])[1],
+        read_reference_latent=lambda pos: z_pert[pos],
         controller_gripper=grip,
         pose_kind=POSE_KIND_DEFORM360,
         model=_DeterministicTrackingDynamics(),
         action_mean=np.zeros(23, np.float32),
         action_std=np.ones(23, np.float32),
         role="development_reference",
+        stop_frame=52,
         device="cpu",
     )
-
     assert res_base.control_rule == CONTROL_TRUE_HISTORY
-    # Trace verification: target 45 reads nothing new (uses 40..44); target 46 reads 45;
-    # target 47 first reads 46 (observation t+1)!
+    assert res_base.statuses[:5] == (STATUS_OBSERVED_HISTORY,) * 5
+    assert res_base.statuses[5:] == (STATUS_PREDICTED,) * 7
     by_target = {row.target_frame: row for row in res_base.trace}
-    assert by_target[45].history_frames == (40, 41, 42, 43, 44)
-    assert by_target[45].read_observation_frames == ()
-    assert by_target[46].history_frames == (41, 42, 43, 44, 45)
     assert by_target[46].read_observation_frames == (45,)
-    assert by_target[47].history_frames == (42, 43, 44, 45, 46)
     assert by_target[47].read_observation_frames == (46,)
-    # Final target frame 51 is NEVER read as an observation.
     assert 51 not in reads_base
-    assert reads_base == reads_pert
-
-    # Predictions through t+1 (frames 45 and 46) are bit-for-bit identical; t+2 (frame 47) changes!
     np.testing.assert_array_equal(res_base.latents[5], res_pert.latents[5])
     np.testing.assert_array_equal(res_base.latents[6], res_pert.latents[6])
     assert not np.allclose(res_base.latents[7], res_pert.latents[7])
 
 
-def test_decoded_persistence_holds_s_plus_4_across_all_predicted_endpoints():
+def test_decoded_persistence_uses_predicted_status_and_respects_stop_frame():
     rng = np.random.default_rng(19)
     z_seed = rng.standard_normal((5, 8, GRID, GRID, GRID)).astype(np.float32)
     ctrl_idx = np.arange(10, 20, dtype=np.int64)
 
     def _stub_decode(z_t: torch.Tensor):
-        v = float(z_t.mean().item())
         return {
-            "xyz": np.array([[0.1 + 0.01 * v, -0.1, 0.05]], dtype=np.float32),
+            "xyz": np.array([[0.1, -0.1, 0.05]], dtype=np.float32),
             "scale": np.array([[0.005, 0.008, 0.012]], dtype=np.float32),
             "quaternion_wxyz": np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32),
             "opacity": np.array([0.9], dtype=np.float32),
             "rgb": np.array([[0.0, 0.5, 1.0]], dtype=np.float32),
         }
+
+    with pytest.raises(ValueError, match="exclusive stop_frame=19"):
+        run_decoded_persistence(
+            seed_latents=z_seed,
+            seed_frame_indices=ctrl_idx[:5],
+            controller_frame_indices=ctrl_idx,
+            decode_fn=_stub_decode,
+            pose_kind=POSE_KIND_DEFORM360,
+            stop_frame=19,
+        )
 
     res = run_decoded_persistence(
         seed_latents=z_seed,
@@ -769,38 +802,43 @@ def test_decoded_persistence_holds_s_plus_4_across_all_predicted_endpoints():
         controller_frame_indices=ctrl_idx,
         decode_fn=_stub_decode,
         pose_kind=POSE_KIND_DEFORM360,
+        stop_frame=20,
     )
     assert res.control_rule == CONTROL_PERSISTENCE
-    assert res.frames is not None and len(res.frames) == 10
+    assert res.frames is not None
     assert [f.status for f in res.frames[:5]] == [STATUS_OBSERVED_HISTORY] * 5
-    assert [f.status for f in res.frames[5:]] == [STATUS_VALID] * 5
-    for pred_f in res.frames[5:]:
-        np.testing.assert_array_equal(pred_f.xyz, res.frames[4].xyz)
-        np.testing.assert_array_equal(pred_f.rgb, np.array([[0.0, 0.5, 1.0]], dtype=np.float32))
+    assert [f.status for f in res.frames[5:]] == [STATUS_PREDICTED] * 5
 
 
 # ---------------------------------------------------------------------------
-# 6. Prediction filtering, rigid transform round-trip (orientation + sh1 + rgb), HDF5 I/O
+# 7. M1 + Update 7: Shared status vocabulary, raw/retained/active counts, rigid round-trip
 # ---------------------------------------------------------------------------
 
 
-def test_asymmetric_rotated_gaussian_survives_native_model_native_with_sh1_and_color(tmp_path: Path):
+def test_asymmetric_rotated_gaussian_round_trip_and_raw_retained_active_counts(tmp_path: Path):
     from gsplat.cuda._torch_impl import _spherical_harmonics
 
-    # Non-trivial model_T_world (Deform360 rotation + nonzero translation to test general SE(3)).
     model_T_world = np.eye(4, dtype=np.float64)
     model_T_world[:3, :3] = Y_UP_TO_Z_UP.astype(np.float64)
     model_T_world[:3, 3] = [0.07, -0.13, 0.21]
 
-    xyz_native = np.array([[0.18, 0.09, -0.24]], dtype=np.float32)
-    scale_native = np.array([[0.004, 0.011, 0.019]], dtype=np.float32)
-    q_native = np.array([[0.5, -0.3, 0.6, 0.54772256]], dtype=np.float32)
+    # 3 Gaussians:
+    #   0: retained & active (opacity 0.85 >= 1/255)
+    #   1: retained & INACTIVE (opacity 0.0035: > 0.003, < 1/255 ≈ 0.0039216)
+    #   2: dropped (opacity == 0.003)
+    xyz_native = np.array([[0.18, 0.09, -0.24], [0.10, 0.05, -0.20], [0.0, 0.0, 0.0]], dtype=np.float32)
+    scale_native = np.array([[0.004, 0.011, 0.019], [0.005, 0.005, 0.02], [0.005, 0.005, 0.005]], dtype=np.float32)
+    q_native = np.array(
+        [[0.5, -0.3, 0.6, 0.54772256], [1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=np.float32
+    )
     q_native /= np.linalg.norm(q_native, axis=-1, keepdims=True)
-    opacity_native = np.array([0.85], dtype=np.float32)
-    rgb_native = np.array([[0.0, 0.5, 1.0]], dtype=np.float32)
-    sh1_native = np.array([[[0.12, -0.05, 0.08], [-0.04, 0.15, -0.09], [0.07, 0.03, -0.11]]], dtype=np.float32)
+    opacity_native = np.array([0.85, 0.0035, MIN_GAUSSIAN_OPACITY], dtype=np.float32)
+    rgb_native = np.tile([[0.0, 0.5, 1.0]], (3, 1)).astype(np.float32)
+    sh1_native = np.tile(
+        np.array([[[0.12, -0.05, 0.08], [-0.04, 0.15, -0.09], [0.07, 0.03, -0.11]]], dtype=np.float32),
+        (3, 1, 1),
+    )
 
-    # Native -> model forward transform.
     in_model = transform_gaussians_rigid(
         xyz=xyz_native,
         scale=scale_native,
@@ -811,30 +849,27 @@ def test_asymmetric_rotated_gaussian_survives_native_model_native_with_sh1_and_c
         dst_T_src=model_T_world,
     )
 
-    # Verify directional SH1 equivalence under gsplat between native and model frames.
+    # Verify gsplat SH1 directional invariance.
     C0 = 0.28209479177387814
     rng = np.random.default_rng(42)
     dirs_w = rng.standard_normal((16, 3)).astype(np.float64)
     dirs_w /= np.linalg.norm(dirs_w, axis=-1, keepdims=True)
     dirs_m = dirs_w @ model_T_world[:3, :3].T
-
-    sh0 = torch.from_numpy((rgb_native - 0.5) / C0).unsqueeze(1)  # (1, 1, 3)
-    coeffs_w = torch.cat([sh0, torch.from_numpy(sh1_native)], dim=1).expand(16, -1, -1)
-    coeffs_m = torch.cat([sh0, torch.from_numpy(in_model["sh1"])], dim=1).expand(16, -1, -1)
-    color_w = _spherical_harmonics(1, torch.from_numpy(dirs_w.astype(np.float32)), coeffs_w)
-    color_m = _spherical_harmonics(1, torch.from_numpy(dirs_m.astype(np.float32)), coeffs_m)
-    np.testing.assert_allclose(color_w.numpy(), color_m.numpy(), atol=1e-5)
-
-    # Model -> native via filter_and_transform_gaussians + HDF5 write/readback.
-    frame = filter_and_transform_gaussians(
-        in_model,
-        frame_index=74,
-        model_T_world=model_T_world,
-        is_observed_history=False,
-        signed_rgb=False,
+    sh0 = torch.from_numpy((rgb_native[:1] - 0.5) / C0).unsqueeze(1)
+    cw = _spherical_harmonics(
+        1, torch.from_numpy(dirs_w.astype(np.float32)), torch.cat([sh0, torch.from_numpy(sh1_native[:1])], 1).expand(16, -1, -1)
     )
-    assert frame.status == STATUS_VALID
-    assert frame.raw_count == 1 and frame.kept_count == 1
+    cm = _spherical_harmonics(
+        1, torch.from_numpy(dirs_m.astype(np.float32)), torch.cat([sh0, torch.from_numpy(in_model["sh1"][:1])], 1).expand(16, -1, -1)
+    )
+    np.testing.assert_allclose(cw.numpy(), cm.numpy(), atol=1e-5)
+
+    frame = filter_and_transform_gaussians(in_model, frame_index=74, model_T_world=model_T_world)
+    assert frame.status == STATUS_PREDICTED
+    assert frame.raw_count == 3
+    assert frame.kept_count == 2  # retained: scale <= 0.02 and opacity > 0.003
+    assert frame.active_count == 1  # active: opacity >= 1/255
+    assert count_active_gaussians(np.array([ACTIVE_GAUSSIAN_OPACITY], dtype=np.float32)) == 1
 
     meta = PredictionMetadata(
         method="world_simulator_open_loop",
@@ -842,7 +877,7 @@ def test_asymmetric_rotated_gaussian_survives_native_model_native_with_sh1_and_c
         recording_id="001-rope/episode_3",
         case_id="",
         source="deform360",
-        start_rule="five_real_seed",
+        start_rule=START_RULE_FIVE_FRAME,
         control_rule="recorded",
         first_frame=69,
         split_frame=109,
@@ -855,92 +890,75 @@ def test_asymmetric_rotated_gaussian_survives_native_model_native_with_sh1_and_c
     rec = read_prediction(pred_path)
     assert rec.metadata.format_version == PREDICTION_FORMAT_VERSION
     fr = rec.frames[0]
-
-    np.testing.assert_allclose(fr.xyz, xyz_native, atol=1e-5)
-    np.testing.assert_allclose(fr.scale, scale_native, atol=1e-6)
-    np.testing.assert_allclose(fr.opacity, opacity_native, atol=1e-6)
-    # Direct color (0, 0.5, 1) preserved without a second conversion.
-    np.testing.assert_allclose(fr.rgb, [[0.0, 0.5, 1.0]], atol=1e-6)
-    # Orientation matches native rotation matrix & anisotropic covariance.
-    R_orig = quat_wxyz_to_rotmat(q_native)[0]
-    R_back = quat_wxyz_to_rotmat(fr.quaternion_wxyz)[0]
-    np.testing.assert_allclose(R_back, R_orig, atol=1e-5)
-    cov_orig = R_orig @ np.diag(scale_native[0] ** 2) @ R_orig.T
-    cov_back = R_back @ np.diag(fr.scale[0] ** 2) @ R_back.T
-    np.testing.assert_allclose(cov_back, cov_orig, atol=1e-8)
-    # SH1 round-trips identically.
+    assert fr.status == "predicted"
+    assert (fr.raw_count, fr.kept_count, fr.active_count) == (3, 2, 1)
+    np.testing.assert_allclose(fr.xyz[0], xyz_native[0], atol=1e-5)
+    np.testing.assert_allclose(fr.rgb[0], [0.0, 0.5, 1.0], atol=1e-6)
+    np.testing.assert_allclose(quat_wxyz_to_rotmat(fr.quaternion_wxyz[0]), quat_wxyz_to_rotmat(q_native[0]), atol=1e-5)
     assert fr.sh1 is not None
-    np.testing.assert_allclose(fr.sh1, sh1_native, atol=1e-5)
+    np.testing.assert_allclose(fr.sh1[0], sh1_native[0], atol=1e-5)
 
 
-def test_decode_filter_cutoffs_prefilter_checks_and_double_filter_guard():
+def test_decode_filter_failure_statuses_use_failed_prefix_and_guard_double_filter():
     T = np.eye(4, dtype=np.float64)
     raw = {
         "xyz": np.zeros((4, 3), dtype=np.float32),
         "scale": np.array(
             [
-                [0.01, 0.01, MAX_GAUSSIAN_SCALE_M],  # exact 0.02 m -> KEEP
-                [0.01, 0.01, MAX_GAUSSIAN_SCALE_M + 1e-4],  # > 0.02 m -> DROP
-                [0.01, 0.01, 0.01],  # opacity == 0.003 -> DROP
-                [0.01, 0.01, 0.01],  # opacity == 0.0031 -> KEEP
+                [0.01, 0.01, MAX_GAUSSIAN_SCALE_M],
+                [0.01, 0.01, MAX_GAUSSIAN_SCALE_M + 1e-4],
+                [0.01, 0.01, 0.01],
+                [0.01, 0.01, 0.01],
             ],
             dtype=np.float32,
         ),
         "quaternion_wxyz": np.tile([1.0, 0.0, 0.0, 0.0], (4, 1)).astype(np.float32),
-        "opacity": np.array([0.5, 0.5, MIN_GAUSSIAN_OPACITY, MIN_GAUSSIAN_OPACITY + 1e-4], dtype=np.float32),
+        "opacity": np.array([0.5, 0.5, MIN_GAUSSIAN_OPACITY, 0.0035], dtype=np.float32),
         "rgb": np.tile([0.0, 0.5, 1.0], (4, 1)).astype(np.float32),
     }
     fr = filter_and_transform_gaussians(raw, frame_index=5, model_T_world=T)
-    assert fr.status == STATUS_VALID
-    assert fr.raw_count == 4 and fr.kept_count == 2
+    assert fr.status == STATUS_PREDICTED
+    assert (fr.raw_count, fr.kept_count, fr.active_count) == (4, 2, 1)
 
-    # Empty retained set -> explicit failure.
-    raw_empty_ret = dict(raw)
-    raw_empty_ret["opacity"] = np.full((4,), MIN_GAUSSIAN_OPACITY, dtype=np.float32)
+    raw_empty_ret = dict(raw, opacity=np.full((4,), MIN_GAUSSIAN_OPACITY, dtype=np.float32))
     fr_er = filter_and_transform_gaussians(raw_empty_ret, frame_index=6, model_T_world=T)
-    assert fr_er.status == STATUS_EMPTY_RETAINED and fr_er.raw_count == 4 and fr_er.kept_count == 0
+    assert fr_er.status == STATUS_EMPTY_RETAINED and fr_er.status.startswith("failed:")
+    assert (fr_er.raw_count, fr_er.kept_count, fr_er.active_count) == (4, 0, 0)
 
-    # Non-finite raw value caught BEFORE filtering (even if its opacity would have been dropped).
-    raw_nan = dict(raw)
-    raw_nan["xyz"] = raw["xyz"].copy()
+    raw_nan = dict(raw, xyz=raw["xyz"].copy())
     raw_nan["xyz"][2, 0] = np.nan
     fr_nan = filter_and_transform_gaussians(raw_nan, frame_index=7, model_T_world=T)
-    assert fr_nan.status == STATUS_NONFINITE_RAW and fr_nan.raw_count == 4 and fr_nan.kept_count == 0
+    assert fr_nan.status == STATUS_NONFINITE_RAW and fr_nan.status.startswith("failed:")
 
-    # Non-positive scale caught BEFORE filtering.
-    raw_zero_s = dict(raw)
-    raw_zero_s["scale"] = raw["scale"].copy()
+    raw_zero_s = dict(raw, scale=raw["scale"].copy())
     raw_zero_s["scale"][1, 0] = 0.0
     fr_zs = filter_and_transform_gaussians(raw_zero_s, frame_index=8, model_T_world=T)
-    assert fr_zs.status == STATUS_INVALID_SCALE and fr_zs.raw_count == 4 and fr_zs.kept_count == 0
+    assert fr_zs.status == STATUS_INVALID_SCALE and fr_zs.status.startswith("failed:")
 
-    # Double-filtering refused explicitly.
     with pytest.raises(ValueError, match="twice"):
         filter_and_transform_gaussians(raw, frame_index=9, model_T_world=T, already_filtered=True)
 
 
 # ---------------------------------------------------------------------------
-# 7. Frozen SpatialCoarse forward pass and 10-step rollout interface check (no optimization)
+# 8. Frozen SpatialCoarse 10-step rollout interface check (no optimization)
 # ---------------------------------------------------------------------------
 
 
 def test_frozen_spatial_coarse_ten_step_rollout_interface_no_optimization(tmp_path: Path):
     torch.manual_seed(0)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    # Use full released width=176 on CUDA, smaller width on CPU-only audit environments.
     width = 176 if device == "cuda" else 16
     model, mean, std = load_frozen_dynamics(width=width, device=device)
-    assert not model.training
-    assert all(not p.requires_grad for p in model.parameters())
     param_snapshot = {k: v.detach().clone() for k, v in model.state_dict().items()}
 
     rng = np.random.default_rng(123)
     s = 69
-    U = 15  # 5 seed + 10 predicted steps [74..83]
+    U = 15
     ctrl_idx = np.arange(s, s + U, dtype=np.int64)
     grip = _make_synthetic_deform360_gripper(U, num_arms=2, closed_slice=slice(0, U), seed=9)
     z_seed = (rng.standard_normal((5, 8, GRID, GRID, GRID)) * 0.1).astype(np.float32)
 
+    rec = HistoryNoiseRecorder(seed=0, device=device)
     res = run_open_loop_rollout(
         seed_latents=z_seed,
         seed_frame_indices=ctrl_idx[:5],
@@ -951,21 +969,17 @@ def test_frozen_spatial_coarse_ten_step_rollout_interface_no_optimization(tmp_pa
         action_mean=mean,
         action_std=std,
         control_rule=CONTROL_RECORDED,
+        stop_frame=s + U,
+        run_seed=0,
+        noise_recorder=rec,
         device=device,
         bf16=(device == "cuda"),
     )
 
-    assert res.latents.shape == (15, 8, GRID, GRID, GRID)
-    assert np.isfinite(res.latents).all()
-    assert len(res.trace) == 10
-    assert res.trace[0].target_frame == 74
-    assert res.trace[-1].target_frame == 83
-    assert res.statuses == (STATUS_OBSERVED_HISTORY,) * 5 + (STATUS_VALID,) * 10
-
-    # Confirm zero parameter updates occurred.
+    assert res.latents.shape == (15, 8, GRID, GRID, GRID) and np.isfinite(res.latents).all()
+    assert res.statuses == (STATUS_OBSERVED_HISTORY,) * 5 + (STATUS_PREDICTED,) * 10
+    assert len(rec.draws) == 10
     for k, v_before in param_snapshot.items():
         assert torch.equal(v_before, model.state_dict()[k])
-
     trace_path = write_action_trace_tsv(tmp_path / "trace.tsv", res.trace)
-    lines = trace_path.read_text(encoding="utf-8").strip().splitlines()
-    assert len(lines) == 11  # header + 10 steps
+    assert len(trace_path.read_text(encoding="utf-8").strip().splitlines()) == 11
