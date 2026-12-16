@@ -44,6 +44,7 @@ from baseline.rollout import (
     LabWorkspaceSpec,
     bind_workspace,
     load_frozen_dynamics,
+    main as rollout_main,
     restricted_load_dynamics_checkpoint,
     verify_lab_workspace_binding,
 )
@@ -63,6 +64,7 @@ from baseline.train_codec import (
     apply_phase_freeze,
     compute_norm_params_from_paths,
     iter_epoch_prepared_steps,
+    load_episode_paths_and_digests,
     load_episode_paths_file,
     load_init_weights_checkpoint,
     load_training_checkpoint,
@@ -74,6 +76,8 @@ from baseline.train_codec import (
 from baseline.train_dynamics import (
     DeterministicWrapBatchSampler,
     MonitoredSegmentDataset,
+    _check_dataset_identity_match,
+    _extract_and_validate_restart_state,
     compute_segment_dataset_identity,
     load_parent_dynamics_init,
     run_monitored_dynamics_training,
@@ -469,8 +473,8 @@ def test_codec_phase_plans_lrs_init_from_and_resume_refusal(tmp_path: Path) -> N
         assert restored["global_step"] == 500
         assert fs_ok.cursor == 1
 
-        # --resume on different dataset with SAME frame count MUST refuse clearly
-        with pytest.raises(ValueError, match="different training dataset"):
+        # --resume on different dataset with SAME frame count MUST refuse clearly naming the differing file
+        with pytest.raises(ValueError, match="ep_b.h5"):
             load_training_checkpoint(
                 ckpt_path,
                 c_res,
@@ -481,8 +485,8 @@ def test_codec_phase_plans_lrs_init_from_and_resume_refusal(tmp_path: Path) -> N
                 expected_dataset_identity=ds_b.dataset_identity(),
             )
 
-        # --resume on different dataset with DIFFERENT frame count MUST refuse clearly
-        with pytest.raises(ValueError, match="different training dataset"):
+        # --resume on different dataset with DIFFERENT frame count MUST refuse clearly naming the differing file
+        with pytest.raises(ValueError, match="ep_c.h5"):
             load_training_checkpoint(
                 ckpt_path,
                 c_res,
@@ -809,8 +813,8 @@ def test_codec_init_from_frozen_encoder_and_joint_only_gpu(tmp_path: Path) -> No
     dec_params_before = {k: v.detach().cpu().clone() for k, v in parent_codec.vae.decoder.named_parameters()}
     head_params_before = {k: v.detach().cpu().clone() for k, v in parent_codec.head.named_parameters()}
 
-    # 1. --resume on different episode MUST fail
-    with pytest.raises(ValueError, match="different training dataset"):
+    # 1. --resume on different episode MUST fail naming the differing file
+    with pytest.raises(ValueError, match="ep_adapt.h5"):
         train_loop(
             [ep_adapt],
             [ep_adapt],
@@ -926,8 +930,8 @@ def test_dynamics_wrapper_init_from_checkpoints_rebind_and_resume_gpu(tmp_path: 
     clip_mean, clip_std = compute_action_norm_from_segments(seg_clip, seq_len=11)
     assert not np.allclose(p_mean[:3], clip_mean[:3], atol=1e-3)
 
-    # 2. --resume on different segment dir MUST refuse
-    with pytest.raises(ValueError, match="different segment dataset"):
+    # 2. --resume on different segment dir MUST refuse naming the differing file
+    with pytest.raises(ValueError, match="segment_00000.h5"):
         run_monitored_dynamics_training(
             latent_dir=seg_clip,
             val_latent_dir=seg_clip,
@@ -972,13 +976,14 @@ def test_dynamics_wrapper_init_from_checkpoints_rebind_and_resume_gpu(tmp_path: 
     assert np.array_equal(a_norm["action_mean"], p_mean)
     assert np.array_equal(a_norm["action_std"], p_std)
 
-    # Update-count checkpoints (including mid-epoch 2 and 5) exist & load with weights_only=True
+    # Update-count checkpoints (including mid-epoch 2 and 5) exist as single atomic files & load with weights_only=True
     for upd in (2, 5, 8):
         u_path = out_adapt / "checkpoints" / f"update_{upd:06d}.pth"
         assert u_path.is_file()
-        assert u_path.with_suffix(".restart_state.pt").is_file()
+        assert not u_path.with_suffix(".restart_state.pt").exists()
         ck = restricted_load_dynamics_checkpoint(u_path)
         assert ck["global_step"] == upd
+        assert ck["restart_state"]["global_step"] == upd
         assert np.array_equal(ck["action_mean"], p_mean)
         assert np.array_equal(ck["action_std"], p_std)
         assert np.allclose(ck["model_state_dict"]["lo"].numpy(), LAB_LO, atol=1e-5)
@@ -1017,3 +1022,411 @@ def test_dynamics_wrapper_init_from_checkpoints_rebind_and_resume_gpu(tmp_path: 
         workspace_max_m=LAB_HI,
     )
     assert res_cont["global_step"] == 12
+
+
+# ---------------------------------------------------------------------------
+# 5. Audit R1 reproductions (M1, M2, M3, and true-history workspace guard)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_m1_same_labels_different_files_refused_and_manifest_fast_path(tmp_path: Path) -> None:
+    # Codec M1 reproduction: two episodes with IDENTICAL recording_id and frame indices,
+    # differing only in actual HDF5 file contents (like WAFT vs ZED depth products for 185424).
+    ep_waft = _write_synthetic_episode(tmp_path / "waft" / "episode.h5", recording_id="185424", num_frames=4, seed=101)
+    ep_zed = _write_synthetic_episode(tmp_path / "zed" / "episode.h5", recording_id="185424", num_frames=4, seed=202)
+    with ObjectEpisodeDataset([ep_waft]) as ds_w, ObjectEpisodeDataset([ep_zed]) as ds_z:
+        id_w = ds_w.dataset_identity()
+        id_z = ds_z.dataset_identity()
+        assert id_w["frame_list_sha256"] == id_z["frame_list_sha256"]
+        assert id_w["input_files_sha256"] != id_z["input_files_sha256"]
+        assert id_w["input_files"][0]["source"] == "file_sha256"
+
+    cfg = CodecConfig.from_workspace(DEFORM_LO, DEFORM_HI, decoder_levels=2, grid=(4, 4, 4))
+    codec = build_object_codec(cfg, device="cpu")
+    tcfg = TrainConfig(n_epochs=10, iters=2)
+    opt, sched = make_optimizer_and_scheduler(codec, tcfg)
+    ckpt = save_checkpoint(
+        tmp_path / "waft.pth",
+        codec,
+        opt,
+        sched,
+        epoch=1,
+        epoch_step=1,
+        global_step=4,
+        best_val_loss=0.5,
+        pos_mean=np.array([0.2, -0.1, 0.05], dtype=np.float32),
+        pos_std=np.array([0.1, 0.1, 0.1], dtype=np.float32),
+        train_cfg=tcfg,
+        dataset_identity=id_w,
+    )
+    with pytest.raises(ValueError, match="zed/episode.h5"):
+        load_training_checkpoint(ckpt, codec, opt, sched, device="cpu", expected_dataset_identity=id_z)
+
+    # Manifest fast path: uses precomputed TSV sha256 bound strictly to resolved full path,
+    # checks byte size, spot-checks real SHA-256, and refuses tampered or wrong-folder manifests.
+    import hashlib
+    from unittest.mock import patch
+    from baseline import train_codec as tc_mod, train_dynamics as td_mod
+
+    real_waft_sha = hashlib.sha256(ep_waft.read_bytes()).hexdigest()
+    manifest = tmp_path / "manifest.tsv"
+    manifest.write_text(
+        f"path\tbytes\tsha256\n{ep_waft}\t{ep_waft.stat().st_size}\t{real_waft_sha}\n",
+        encoding="utf-8",
+    )
+    paths_m, digests_m = load_episode_paths_and_digests(manifest)
+    with ObjectEpisodeDataset(paths_m, manifest_digests=digests_m) as ds_m:
+        id_m = ds_m.dataset_identity()
+        assert id_m["input_files"][0]["source"] == "manifest"
+        assert id_m["input_files"][0]["sha256"] == real_waft_sha
+
+    # Wrong-folder manifest (waft manifest supplied for zed episode with identical basename):
+    # MUST NOT match by basename; zed is hashed directly and refused against waft checkpoint.
+    with ObjectEpisodeDataset([ep_zed], manifest_digests=digests_m) as ds_wrong_m:
+        id_wrong_m = ds_wrong_m.dataset_identity()
+        assert id_wrong_m["input_files"][0]["source"] == "file_sha256"
+        assert id_wrong_m["input_files"][0]["sha256"] != real_waft_sha
+
+    # Tampered manifest digest on matching path + size MUST be refused by real-digest check.
+    tampered_manifest = tmp_path / "tampered_manifest.tsv"
+    tampered_manifest.write_text(
+        f"path\tbytes\tsha256\n{ep_waft}\t{ep_waft.stat().st_size}\t{'a' * 64}\n",
+        encoding="utf-8",
+    )
+    paths_t, digests_t = load_episode_paths_and_digests(tampered_manifest)
+    with ObjectEpisodeDataset(paths_t, manifest_digests=digests_t) as ds_t:
+        with pytest.raises(ValueError, match="manifest SHA-256 mismatch"):
+            ds_t.dataset_identity()
+
+    bad_manifest = tmp_path / "bad_manifest.tsv"
+    bad_manifest.write_text(
+        f"path\tbytes\tsha256\n{ep_waft}\t{ep_waft.stat().st_size + 1}\t{real_waft_sha}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="byte size mismatch"):
+        load_episode_paths_and_digests(bad_manifest)
+
+    # Spot-check vs fine-tuning full-verify count test (20 episodes): fresh start hashes only 8,
+    # while fine-tuning --resume (<= 32 files) verifies all 20.
+    many_ep_dir = tmp_path / "many_eps"
+    many_ep_dir.mkdir()
+    many_ep_paths: list[Path] = []
+    many_ep_digests: dict[Path, str] = {}
+    many_ep_sizes: dict[Path, int] = {}
+    for i in range(20):
+        lp = many_ep_dir / f"ep_{i:02d}.h5"
+        lp.symlink_to(ep_waft)
+        many_ep_paths.append(lp)
+        many_ep_digests[lp] = real_waft_sha
+        many_ep_sizes[lp] = ep_waft.stat().st_size
+    orig_codec_sha = tc_mod._sha256_file
+    codec_hash_calls: list[Path] = []
+
+    def spy_codec_sha(p: Path) -> str:
+        codec_hash_calls.append(Path(p))
+        return orig_codec_sha(p)
+
+    with patch.object(tc_mod, "_sha256_file", spy_codec_sha):
+        with ObjectEpisodeDataset(many_ep_paths, manifest_digests=many_ep_digests, manifest_sizes=many_ep_sizes) as ds20:
+            id_fresh = ds20.dataset_identity(is_resume=False)
+            assert len(codec_hash_calls) == tc_mod.MANIFEST_SPOT_CHECK_COUNT
+            assert all(r["source"] == "manifest" for r in id_fresh["input_files"])
+            codec_hash_calls.clear()
+            id_res = ds20.dataset_identity(is_resume=True)
+            assert len(codec_hash_calls) == 20
+            assert id_res["input_files_sha256"] == id_fresh["input_files_sha256"]
+
+    # Verify train_loop exposes train_manifest_digests & train_manifest_sizes for direct callers (GRASP worker).
+    import inspect
+    tl_params = inspect.signature(train_loop).parameters
+    assert "train_manifest_digests" in tl_params
+    assert "train_manifest_sizes" in tl_params
+
+    # Motion M1 reproduction: two segment directories with IDENTICAL filename, uuid, num_frames,
+    # and byte count, but different latents (two different encoders for the same interaction).
+    seg_enc1 = tmp_path / "seg_enc1"
+    seg_enc2 = tmp_path / "seg_enc2"
+    _write_synthetic_segment(seg_enc1 / "segment_00000.h5", num_frames=24, uuid="001-rope/episode_3", seed=1)
+    _write_synthetic_segment(seg_enc2 / "segment_00000.h5", num_frames=24, uuid="001-rope/episode_3", seed=2)
+    id_s1 = compute_segment_dataset_identity(seg_enc1, seq_len=11)
+    id_s2 = compute_segment_dataset_identity(seg_enc2, seq_len=11)
+    assert id_s1["manifest_sha256"] == id_s2["manifest_sha256"]
+    assert id_s1["input_files_sha256"] != id_s2["input_files_sha256"]
+    with pytest.raises(ValueError, match="segment_00000.h5"):
+        _check_dataset_identity_match(id_s1, id_s2, ckpt_path=tmp_path / "parent.pth")
+
+    # Segment manifest fast path via outputs.tsv uses real manifest digest bound strictly to resolved full path
+    s_file = seg_enc1 / "segment_00000.h5"
+    real_s1_sha = hashlib.sha256(s_file.read_bytes()).hexdigest()
+    (seg_enc1 / "outputs.tsv").write_text(
+        f"path\trole\trecording_id\tbytes\tsha256\nsegment_00000.h5\tdevelopment_train\t001-rope/episode_3\t{s_file.stat().st_size}\t{real_s1_sha}\n",
+        encoding="utf-8",
+    )
+    id_s1_m = compute_segment_dataset_identity(seg_enc1, seq_len=11)
+    assert id_s1_m["input_files"][0]["source"] == "manifest"
+    assert id_s1_m["input_files"][0]["sha256"] == real_s1_sha
+
+    # Audit Round 2 M1 reproduction: passing seg_enc1's manifest (relative OR absolute path) for seg_enc2
+    # MUST NOT match by basename; seg_enc2 is hashed directly and refused against id_s1_m!
+    id_s2_with_wrong_rel_manifest = compute_segment_dataset_identity(
+        seg_enc2, seq_len=11, manifest_tsv=seg_enc1 / "outputs.tsv", is_resume=True
+    )
+    assert id_s2_with_wrong_rel_manifest["input_files"][0]["source"] == "file_sha256"
+    with pytest.raises(ValueError, match="seg_enc2/segment_00000.h5"):
+        _check_dataset_identity_match(id_s1_m, id_s2_with_wrong_rel_manifest, ckpt_path=tmp_path / "parent.pth")
+
+    abs_manifest = tmp_path / "seg_enc1_abs.tsv"
+    abs_manifest.write_text(
+        f"path\tbytes\tsha256\n{s_file.resolve()}\t{s_file.stat().st_size}\t{real_s1_sha}\n",
+        encoding="utf-8",
+    )
+    id_s2_with_wrong_abs_manifest = compute_segment_dataset_identity(
+        seg_enc2, seq_len=11, manifest_tsv=abs_manifest, is_resume=True
+    )
+    assert id_s2_with_wrong_abs_manifest["input_files"][0]["source"] == "file_sha256"
+    with pytest.raises(ValueError, match="seg_enc2/segment_00000.h5"):
+        _check_dataset_identity_match(id_s1_m, id_s2_with_wrong_abs_manifest, ckpt_path=tmp_path / "parent.pth")
+
+    # Tampered manifest on matching segment path MUST be refused
+    bad_seg_manifest = tmp_path / "bad_seg.tsv"
+    bad_seg_manifest.write_text(
+        f"path\tbytes\tsha256\n{s_file.resolve()}\t{s_file.stat().st_size}\t{'b' * 64}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="manifest SHA-256 mismatch"):
+        compute_segment_dataset_identity(seg_enc1, seq_len=11, manifest_tsv=bad_seg_manifest)
+
+    # Motion spot-check vs fine-tuning full-verify count test (20 segments)
+    many_seg_dir = tmp_path / "many_segs"
+    many_seg_dir.mkdir()
+    seg_lines = ["path\tbytes\tsha256"]
+    for i in range(20):
+        sp = many_seg_dir / f"segment_{i:05d}.h5"
+        sp.symlink_to(s_file)
+        seg_lines.append(f"{sp.resolve()}\t{s_file.stat().st_size}\t{real_s1_sha}")
+    (many_seg_dir / "outputs.tsv").write_text("\n".join(seg_lines) + "\n", encoding="utf-8")
+    orig_dyn_sha = td_mod._sha256_file
+    dyn_hash_calls: list[Path] = []
+
+    def spy_dyn_sha(p: Path) -> str:
+        dyn_hash_calls.append(Path(p))
+        return orig_dyn_sha(p)
+
+    with patch.object(td_mod, "_sha256_file", spy_dyn_sha):
+        id_dyn_fresh = compute_segment_dataset_identity(many_seg_dir, seq_len=11, is_resume=False)
+        assert len(dyn_hash_calls) == td_mod.MANIFEST_SPOT_CHECK_COUNT
+        assert all(r["source"] == "manifest" for r in id_dyn_fresh["input_files"])
+        dyn_hash_calls.clear()
+        id_dyn_res = compute_segment_dataset_identity(many_seg_dir, seq_len=11, is_resume=True)
+        assert len(dyn_hash_calls) == 20
+        assert id_dyn_res["input_files_sha256"] == id_dyn_fresh["input_files_sha256"]
+
+
+def test_audit_m2_and_m3_dynamics_resume_fresh_dir_and_atomic_pair_cpu(tmp_path: Path) -> None:
+    """Reproduce auditor M2 (fresh-dir resume action stats) and M3 (torn rolling pair) on CPU."""
+    import csv
+    import inspect
+    from unittest.mock import patch
+    from deform360 import train as upstream
+
+    seg_dir = tmp_path / "segs"
+    _write_synthetic_segment(seg_dir / "segment_00000.h5", num_frames=24, uuid="001-rope/episode_3", action_offset=0.05, seed=7)
+
+    parent = tmp_path / "parent.pth"
+    amean = np.linspace(-0.40, 0.70, ACTION_DIM).astype(np.float32)
+    astd = np.linspace(0.30, 1.30, ACTION_DIM).astype(np.float32)
+    amean[-1], astd[-1] = 0.0, 1.0
+    m = SpatialCoarse(8)
+    m.set_action_norm(amean, astd)
+    torch.save({"model_state_dict": m.state_dict(), "action_mean": amean, "action_std": astd, "epoch": 10}, parent)
+
+    def light_forward(self, z, act, noise, anchor, anchor_act):
+        return z[:, 4] * 0.98 + anchor[:, 0] * 0.02 + self.out.weight.mean() + noise[:, :5].mean() * 0.01
+
+    import types
+    orig_main = upstream.main
+    src = inspect.getsource(orig_main)
+    assert 'device, out = "cuda",' in src
+    ns = dict(upstream.__dict__)
+    exec(compile(src.replace('device, out = "cuda",', 'device, out = "cpu",'), upstream.__file__, "exec"), ns)
+    cpu_main = types.FunctionType(ns["main"].__code__, upstream.__dict__, "main")
+
+    common = dict(
+        latent_dir=seg_dir,
+        val_latent_dir=seg_dir,
+        width=8,
+        lr=1e-5,
+        min_lr=1e-5,
+        batch_size=2,
+        iters=2,
+        val_iters=1,
+        num_workers=0,
+        save_interval=1,
+        seed=1701,
+    )
+    adapt_out = tmp_path / "adapt"
+    resume_fresh_out = tmp_path / "resume_fresh"
+    conflict_out = tmp_path / "resume_conflict"
+
+    with patch.object(upstream, "main", cpu_main), patch.object(SpatialCoarse, "forward", light_forward):
+        # 1. Fresh adaptation from parent (1 epoch, 2 updates)
+        run_monitored_dynamics_training(
+            out_dir=adapt_out, init_from=parent, fixed_ar=5, n_epochs=1, checkpoint_updates=[1, 2], **common
+        )
+        # Verify single atomic checkpoint (embedded restart_state, no separate rolling sidecar)
+        assert not (adapt_out / "checkpoints" / "last_valid.restart_state.pt").exists()
+        ck_adapt = restricted_load_dynamics_checkpoint(adapt_out / "checkpoints" / "last_valid.pth")
+        assert ck_adapt["restart_state"]["epoch"] == 0 and ck_adapt["restart_state"]["global_step"] == 2
+
+        # 2. M2: Resume into a FRESH output directory must preserve parent action stats in datasets & new checkpoints
+        run_monitored_dynamics_training(
+            out_dir=resume_fresh_out,
+            resume=adapt_out / "checkpoints" / "last_valid.pth",
+            fixed_ar=5,
+            n_epochs=2,
+            **common,
+        )
+        ck_final = restricted_load_dynamics_checkpoint(resume_fresh_out / "checkpoints" / "latest.pth")
+        assert np.array_equal(ck_final["action_mean"], amean)
+        assert np.array_equal(ck_final["action_std"], astd)
+        assert np.array_equal(ck_final["model_state_dict"]["action_mean"].numpy(), amean)
+        assert np.array_equal(ck_final["model_state_dict"]["action_std"].numpy(), astd)
+        fresh_norm = np.load(resume_fresh_out / "action_norm_params.npz")
+        assert np.array_equal(fresh_norm["action_mean"], amean)
+        assert np.array_equal(fresh_norm["action_std"], astd)
+
+        # 3. M2: Conflicting action_norm_params.npz in target output directory MUST be refused
+        conflict_out.mkdir(parents=True, exist_ok=True)
+        np.savez(conflict_out / "action_norm_params.npz", action_mean=amean + 0.5, action_std=astd)
+        with pytest.raises(ValueError, match="disagrees with the checkpoint's action statistics"):
+            run_monitored_dynamics_training(
+                out_dir=conflict_out,
+                resume=adapt_out / "checkpoints" / "last_valid.pth",
+                fixed_ar=5,
+                n_epochs=2,
+                **common,
+            )
+
+        # 4. M3: Torn legacy pair (epoch 1 model without embedded restart_state + epoch 0 sidecar) MUST be refused
+        torn_out = tmp_path / "torn_legacy"
+        torn_ck = torn_out / "checkpoints"
+        torn_ck.mkdir(parents=True, exist_ok=True)
+        legacy_model_ck = dict(ck_final)
+        legacy_model_ck.pop("restart_state", None)
+        torch.save(legacy_model_ck, torn_ck / "last_valid.pth")
+        torch.save(ck_adapt["restart_state"], torn_ck / "last_valid.restart_state.pt")
+        with pytest.raises(ValueError, match="disagrees with sidecar"):
+            _extract_and_validate_restart_state(legacy_model_ck, torn_ck / "last_valid.pth")
+        with pytest.raises(ValueError, match="consistent model/restart_state pair"):
+            run_monitored_dynamics_training(out_dir=torn_out, resume="auto", fixed_ar=5, n_epochs=3, **common)
+
+        # 4b. Legacy checkpoint with MISSING sidecar MUST be refused by default and accepted only with explicit opt-in
+        missing_sc_out = tmp_path / "missing_sidecar_legacy"
+        missing_sc_ck = missing_sc_out / "checkpoints"
+        missing_sc_ck.mkdir(parents=True, exist_ok=True)
+        missing_sc_path = missing_sc_ck / "last_valid.pth"
+        torch.save(legacy_model_ck, missing_sc_path)
+        with pytest.raises(ValueError, match="allow-legacy-missing-restart-state"):
+            run_monitored_dynamics_training(
+                out_dir=tmp_path / "missing_sc_refused",
+                resume=missing_sc_path,
+                fixed_ar=5,
+                n_epochs=3,
+                **common,
+            )
+        with pytest.raises(ValueError, match="consistent model/restart_state pair"):
+            run_monitored_dynamics_training(out_dir=missing_sc_out, resume="auto", fixed_ar=5, n_epochs=3, **common)
+        # Explicit opt-in succeeds cleanly
+        run_monitored_dynamics_training(
+            out_dir=tmp_path / "missing_sc_allowed",
+            resume=missing_sc_path,
+            fixed_ar=5,
+            n_epochs=3,
+            allow_legacy_missing_restart_state=True,
+            **common,
+        )
+
+        # 4c. Audit Round 2 M1 CLI reproduction: --resume with alternate segment directory (same basename,
+        # uuid, num_frames, and byte count) + original directory's --manifest-tsv MUST be refused before trainer runs.
+        import hashlib
+
+        orig_seg_file = seg_dir / "segment_00000.h5"
+        orig_manifest = tmp_path / "orig_segs_manifest.tsv"
+        orig_manifest.write_text(
+            f"path\tbytes\tsha256\n{orig_seg_file.resolve()}\t{orig_seg_file.stat().st_size}\t"
+            f"{hashlib.sha256(orig_seg_file.read_bytes()).hexdigest()}\n",
+            encoding="utf-8",
+        )
+        alt_seg_dir = tmp_path / "segs_alt_encoder"
+        _write_synthetic_segment(
+            alt_seg_dir / "segment_00000.h5", num_frames=24, uuid="001-rope/episode_3", action_offset=0.05, seed=99
+        )
+        assert (alt_seg_dir / "segment_00000.h5").stat().st_size == orig_seg_file.stat().st_size
+        alt_common = dict(common)
+        alt_common["latent_dir"] = alt_seg_dir
+        alt_common["val_latent_dir"] = alt_seg_dir
+        with pytest.raises(ValueError, match="segs_alt_encoder/segment_00000.h5"):
+            run_monitored_dynamics_training(
+                out_dir=tmp_path / "m1_alt_refused",
+                resume=adapt_out / "checkpoints" / "last_valid.pth",
+                manifest_tsv=orig_manifest,
+                fixed_ar=5,
+                n_epochs=2,
+                **alt_common,
+            )
+
+        # 5. M3: Atomic single-file checkpoint continues at exact epoch 2 / step 5 even if a stale sidecar is dropped next to it
+        atomic_out = tmp_path / "atomic_continue"
+        atomic_ck = atomic_out / "checkpoints"
+        atomic_ck.mkdir(parents=True, exist_ok=True)
+        torch.save(ck_final, atomic_ck / "last_valid.pth")
+        torch.save(ck_adapt["restart_state"], atomic_ck / "last_valid.restart_state.pt")  # stale external file ignored
+        run_monitored_dynamics_training(out_dir=atomic_out, resume="auto", fixed_ar=5, n_epochs=3, **common)
+        with (atomic_out / "draws.tsv").open("r", encoding="utf-8") as fh:
+            first_row = next(csv.DictReader(fh, delimiter="\t"))
+        assert (int(first_row["global_step"]), int(first_row["epoch"])) == (5, 2)
+
+
+def test_audit_true_history_rollout_refuses_implicit_workspace_rebind(tmp_path: Path) -> None:
+    # Save a Deform360 dynamics checkpoint and a development_reference latent file with Lab workspace attrs.
+    dyn = SpatialCoarse(width=8)
+    amean = np.zeros(ACTION_DIM, dtype=np.float32)
+    astd = np.ones(ACTION_DIM, dtype=np.float32)
+    dyn.set_action_norm(amean, astd)
+    ckpt = tmp_path / "deform_dyn.pth"
+    torch.save({"model_state_dict": dyn.state_dict(), "action_mean": amean, "action_std": astd, "epoch": 0, "args": {"width": 8}}, ckpt)
+
+    ref_h5 = tmp_path / "lab_dev_ref_latents.h5"
+    T = 7
+    with h5py.File(ref_h5, "w") as f:
+        f.create_dataset("z", data=np.zeros((T, 1, 8, GRID, GRID, GRID), dtype=np.float16))
+        f.create_dataset("raw_frame", data=np.arange(T, dtype=np.int64))
+        grip = np.zeros((T, 1, 5, 3), dtype=np.float32)
+        grip[:, 0, 1:4] = np.eye(3, dtype=np.float32)
+        f.create_dataset("gripper", data=grip)
+        f.create_dataset("model_T_world", data=np.eye(4, dtype=np.float64))
+        f.attrs["role"] = "development_reference"
+        f.attrs["case_id"] = ""
+        f.attrs["pose_kind"] = "lab_pad"
+        f.attrs["workspace_min_m"] = LAB_LO
+        f.attrs["workspace_max_m"] = LAB_HI
+
+    # Without explicit --rebind-workspace or --workspace-min/--workspace-max: MUST refuse
+    with pytest.raises(ValueError, match="Pass --rebind-workspace"):
+        rollout_main([
+            "--checkpoint", str(ckpt),
+            "--true-history", str(ref_h5),
+            "--out-latents", str(tmp_path / "refused_out.h5"),
+            "--device", "cpu",
+        ])
+
+    # With explicit --rebind-workspace: succeeds cleanly
+    rc = rollout_main([
+        "--checkpoint", str(ckpt),
+        "--true-history", str(ref_h5),
+        "--rebind-workspace",
+        "--out-latents", str(tmp_path / "rebound_out.h5"),
+        "--device", "cpu",
+    ])
+    assert rc == 0
+    assert (tmp_path / "rebound_out.h5").is_file()

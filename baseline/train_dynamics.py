@@ -120,13 +120,124 @@ def _restore_rng_state(state: dict[str, Any] | None) -> None:
         torch.cuda.set_rng_state_all([t.cpu() for t in state["torch_cuda"]])
 
 
-def compute_segment_dataset_identity(segment_dir: Path | str, *, seq_len: int) -> dict[str, Any]:
-    """Compute a deterministic ``weights_only=True``-safe fingerprint for a training segment directory."""
-    files = _verify_segment_directory_roles(segment_dir, context="dynamics dataset identity")
+def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+MANIFEST_SPOT_CHECK_COUNT = 8
+RESUME_FULL_VERIFY_MAX_FILES = 32
+
+
+def _select_manifest_verify_indices(
+    matched_indices: Sequence[int],
+    *,
+    full_verify: bool,
+    sample_size: int = MANIFEST_SPOT_CHECK_COUNT,
+) -> set[int]:
+    n = len(matched_indices)
+    if n == 0:
+        return set()
+    if full_verify or n <= sample_size:
+        return set(matched_indices)
+    if sample_size <= 1:
+        return {matched_indices[0]}
+    positions = {int(round(i * (n - 1) / (sample_size - 1))) for i in range(sample_size)}
+    return {matched_indices[pos] for pos in positions}
+
+
+def _load_segment_manifest_digests(
+    segment_dir: Path,
+    manifest_tsv: Path | str | None = None,
+) -> dict[str, tuple[str, int | None]]:
+    """Load precomputed segment SHA-256 digests keyed strictly by resolved full path.
+
+    Never matches by file basename: a manifest naming files in another directory will not
+    match files in ``segment_dir``.
+    """
+    candidates: list[Path] = []
+    if manifest_tsv is not None:
+        mp = Path(manifest_tsv)
+        if not mp.is_file():
+            raise FileNotFoundError(f"Segment manifest TSV not found: {mp}")
+        candidates.append(mp)
+    else:
+        for name in ("outputs.tsv", "inputs.tsv"):
+            cand = segment_dir / name
+            if cand.is_file():
+                candidates.append(cand)
+                break
+
+    entries: dict[str, tuple[str, int | None]] = {}
+    for mp in candidates:
+        lines = [
+            ln.strip()
+            for ln in mp.read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")
+        ]
+        if not lines:
+            continue
+        header = lines[0].split("\t")
+        if "path" not in header or "sha256" not in header:
+            if manifest_tsv is not None:
+                raise ValueError(f"{mp}: manifest TSV must contain 'path' and 'sha256' columns, got {header}.")
+            continue
+        p_col = header.index("path")
+        sha_col = header.index("sha256")
+        bytes_col = (
+            header.index("bytes")
+            if "bytes" in header
+            else (header.index("size_bytes") if "size_bytes" in header else None)
+        )
+        for line_no, ln in enumerate(lines[1:], start=2):
+            parts = ln.split("\t")
+            if len(parts) <= max(p_col, sha_col):
+                continue
+            raw_p = Path(parts[p_col].strip())
+            fp = raw_p if raw_p.is_absolute() else (mp.parent / raw_p)
+            sha = parts[sha_col].strip().lower()
+            if not sha:
+                raise ValueError(f"{mp}:{line_no}: empty sha256 digest for {fp}.")
+            expected_bytes: int | None = None
+            if bytes_col is not None and len(parts) > bytes_col and parts[bytes_col].strip():
+                expected_bytes = int(parts[bytes_col].strip())
+            resolved_key = str(fp.resolve())
+            entries[resolved_key] = (sha, expected_bytes)
+    return entries
+
+
+def compute_segment_dataset_identity(
+    segment_dir: Path | str,
+    *,
+    seq_len: int,
+    manifest_tsv: Path | str | None = None,
+    is_resume: bool = False,
+    verify_all_manifest_digests: bool = False,
+) -> dict[str, Any]:
+    """Compute a deterministic ``weights_only=True``-safe fingerprint binding segment files and contents.
+
+    Manifest digests (from ``manifest_tsv`` or sibling ``outputs.tsv``/``inputs.tsv``) are matched
+    strictly by resolved full path (never basename). Every manifest-matched file has its byte size
+    checked when recorded, a deterministic fixed sample (up to ``MANIFEST_SPOT_CHECK_COUNT``) has
+    its real SHA-256 verified against the manifest, and on ``--resume`` of small/fine-tuning runs
+    (``<= RESUME_FULL_VERIFY_MAX_FILES`` files) every file's real SHA-256 is verified. Any file not
+    named in the manifest is hashed directly.
+    """
+    folder = Path(segment_dir)
+    files = _verify_segment_directory_roles(folder, context="dynamics dataset identity")
+    manifest_entries = _load_segment_manifest_digests(folder, manifest_tsv=manifest_tsv)
+    h = hashlib.sha256()
+    files_h = hashlib.sha256()
     num_starts = 0
     total_frames = 0
-    for fp in files:
+    raw_records: list[dict[str, Any]] = []
+    matched_indices: list[int] = []
+    for idx, fp in enumerate(files):
+        resolved_fp = str(fp.resolve())
+        actual_bytes = int(fp.stat().st_size)
         with h5py.File(fp, "r") as f:
             n_frames = int(len(f["z"]))
             uuid = f.attrs.get("uuid", fp.name)
@@ -134,16 +245,69 @@ def compute_segment_dataset_identity(segment_dir: Path | str, *, seq_len: int) -
                 uuid = uuid.decode("utf-8")
             elif isinstance(uuid, np.bytes_):
                 uuid = bytes(uuid).decode("utf-8")
+            uuid_str = str(uuid)
             starts = max(0, n_frames - int(seq_len) + 1)
             num_starts += starts
             total_frames += n_frames
-            h.update(f"{fp.name}\t{uuid}\t{n_frames}\n".encode("utf-8"))
+            h.update(f"{fp.name}\t{uuid_str}\t{n_frames}\n".encode("utf-8"))
+        m_entry = manifest_entries.get(resolved_fp)
+        if m_entry is not None:
+            digest, expected_bytes = m_entry
+            if expected_bytes is not None and actual_bytes != expected_bytes:
+                raise ValueError(
+                    f"Segment manifest byte size mismatch for {fp}: got {actual_bytes}, expected {expected_bytes}."
+                )
+            digest_source = "manifest"
+            matched_indices.append(idx)
+        else:
+            digest = _sha256_file(fp)
+            digest_source = "file_sha256"
+        raw_records.append(
+            {
+                "fp": fp,
+                "name": fp.name,
+                "path": str(fp),
+                "uuid": uuid_str,
+                "num_frames": int(n_frames),
+                "size_bytes": actual_bytes,
+                "sha256": digest,
+                "source": digest_source,
+            }
+        )
+
+    full_verify = bool(verify_all_manifest_digests or (is_resume and len(files) <= RESUME_FULL_VERIFY_MAX_FILES))
+    verify_indices = _select_manifest_verify_indices(matched_indices, full_verify=full_verify)
+    for idx in sorted(verify_indices):
+        rec = raw_records[idx]
+        actual_sha = _sha256_file(rec["fp"])
+        if actual_sha != rec["sha256"]:
+            raise ValueError(
+                f"Segment manifest SHA-256 mismatch for {rec['fp']}: "
+                f"manifest={rec['sha256'][:16]} vs actual={actual_sha[:16]}."
+            )
+
+    input_files: list[dict[str, Any]] = []
+    for rec in raw_records:
+        files_h.update(f"{rec['name']}\t{rec['uuid']}\t{rec['num_frames']}\t{rec['sha256']}\n".encode("utf-8"))
+        input_files.append(
+            {
+                "name": rec["name"],
+                "path": rec["path"],
+                "uuid": rec["uuid"],
+                "num_frames": rec["num_frames"],
+                "size_bytes": rec["size_bytes"],
+                "sha256": rec["sha256"],
+                "source": rec["source"],
+            }
+        )
     return {
         "num_files": int(len(files)),
         "num_frames": int(total_frames),
         "num_starts": int(num_starts),
         "seq_len": int(seq_len),
         "manifest_sha256": h.hexdigest(),
+        "input_files_sha256": files_h.hexdigest(),
+        "input_files": input_files,
     }
 
 
@@ -155,19 +319,138 @@ def _check_dataset_identity_match(
 ) -> None:
     if not isinstance(ckpt_identity, dict):
         return
+    ckpt_files = ckpt_identity.get("input_files")
+    curr_files = expected_identity.get("input_files")
+    if isinstance(ckpt_files, list) and isinstance(curr_files, list):
+        common_n = min(len(ckpt_files), len(curr_files))
+        for i in range(common_n):
+            cf = ckpt_files[i]
+            nf = curr_files[i]
+            if (
+                str(cf.get("sha256", "")).lower() != str(nf.get("sha256", "")).lower()
+                or int(cf.get("num_frames", -1)) != int(nf.get("num_frames", -2))
+                or str(cf.get("uuid", "")) != str(nf.get("uuid", ""))
+                or (
+                    "size_bytes" in cf
+                    and "size_bytes" in nf
+                    and int(cf["size_bytes"]) != int(nf["size_bytes"])
+                )
+            ):
+                raise ValueError(
+                    f"Refusing --resume from {ckpt_path}: input segment file #{i} differs "
+                    f"(ckpt={cf.get('path', cf.get('name'))!r} sha256={str(cf.get('sha256', ''))[:16]} vs "
+                    f"current={nf.get('path', nf.get('name'))!r} sha256={str(nf.get('sha256', ''))[:16]}). "
+                    "Use --init-from to start a new run from existing dynamics weights on another dataset."
+                )
+        if len(ckpt_files) != len(curr_files):
+            extra = ckpt_files[common_n] if len(ckpt_files) > common_n else curr_files[common_n]
+            side = "checkpoint" if len(ckpt_files) > common_n else "current"
+            raise ValueError(
+                f"Refusing --resume from {ckpt_path}: input segment count differs "
+                f"(ckpt={len(ckpt_files)} vs current={len(curr_files)}); first differing file #{common_n} "
+                f"({side}={extra.get('path', extra.get('name'))!r}). "
+                "Use --init-from to start a new run from existing dynamics weights on another dataset."
+            )
     if (
         int(ckpt_identity.get("num_files", -1)) != int(expected_identity["num_files"])
         or int(ckpt_identity.get("num_starts", -1)) != int(expected_identity["num_starts"])
         or str(ckpt_identity.get("manifest_sha256", "")) != str(expected_identity["manifest_sha256"])
     ):
+        first_file = (
+            curr_files[0].get("path", curr_files[0].get("name"))
+            if isinstance(curr_files, list) and curr_files
+            else "<unknown>"
+        )
         raise ValueError(
             f"Refusing --resume from {ckpt_path}: checkpoint belongs to a different segment dataset "
-            f"(ckpt files={ckpt_identity.get('num_files')}, starts={ckpt_identity.get('num_starts')}, "
+            f"(first file={first_file!r}, ckpt files={ckpt_identity.get('num_files')}, "
+            f"starts={ckpt_identity.get('num_starts')}, "
             f"sha={str(ckpt_identity.get('manifest_sha256', ''))[:16]} vs "
             f"current files={expected_identity['num_files']}, starts={expected_identity['num_starts']}, "
             f"sha={str(expected_identity['manifest_sha256'])[:16]}). "
             "Use --init-from to start a new run from existing dynamics weights on another dataset."
         )
+
+
+def _extract_and_validate_restart_state(
+    ck: dict[str, Any],
+    ckpt_path: Path | str,
+    *,
+    load_fn=_ORIG_TORCH_LOAD,
+    allow_legacy_missing_restart_state: bool = False,
+) -> dict[str, Any] | None:
+    """Return validated restart state matching ``ck['epoch']``.
+
+    Refuses both mismatched legacy sidecars and legacy checkpoints missing their sidecar unless
+    ``allow_legacy_missing_restart_state=True`` is passed explicitly.
+    """
+    ck_epoch = int(ck["epoch"])
+    embedded = ck.get("restart_state")
+    if isinstance(embedded, dict):
+        if int(embedded.get("epoch", -1)) != ck_epoch:
+            raise ValueError(
+                f"Refusing --resume from {ckpt_path}: embedded restart_state epoch={embedded.get('epoch')} "
+                f"disagrees with checkpoint epoch={ck_epoch}."
+            )
+        return embedded
+    sidecar = Path(str(ckpt_path)).with_suffix(".restart_state.pt")
+    if sidecar.is_file():
+        sc = load_fn(sidecar, map_location="cpu", weights_only=True)
+        if not isinstance(sc, dict) or int(sc.get("epoch", -1)) != ck_epoch:
+            sc_ep = sc.get("epoch") if isinstance(sc, dict) else None
+            raise ValueError(
+                f"Refusing --resume from {ckpt_path}: checkpoint epoch={ck_epoch} disagrees with "
+                f"sidecar {sidecar} epoch={sc_ep} (incomplete/mismatched checkpoint pair)."
+            )
+        return sc
+    if allow_legacy_missing_restart_state:
+        return None
+    raise ValueError(
+        f"Refusing --resume from legacy checkpoint {ckpt_path}: checkpoint has no embedded restart_state "
+        f"and sidecar {sidecar} is missing. Pass --allow-legacy-missing-restart-state "
+        "(or allow_legacy_missing_restart_state=True) to resume without saved RNG state."
+    )
+
+
+def _extract_and_validate_checkpoint_action_norm(
+    ck: dict[str, Any],
+    ckpt_path: Path | str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract checkpoint action statistics and refuse internal top-level vs model-buffer conflicts."""
+    top_mean = ck.get("action_mean")
+    top_std = ck.get("action_std")
+    sd = ck.get("model_state_dict") if isinstance(ck.get("model_state_dict"), dict) else {}
+    buf_mean = sd.get("action_mean") if isinstance(sd, dict) else None
+    buf_std = sd.get("action_std") if isinstance(sd, dict) else None
+
+    top_pair = (
+        _validate_action_norm(np.asarray(top_mean, dtype=np.float32), np.asarray(top_std, dtype=np.float32))
+        if (top_mean is not None and top_std is not None)
+        else None
+    )
+    buf_pair = (
+        _validate_action_norm(
+            buf_mean.detach().cpu().numpy().astype(np.float32),
+            buf_std.detach().cpu().numpy().astype(np.float32),
+        )
+        if (torch.is_tensor(buf_mean) and torch.is_tensor(buf_std))
+        else None
+    )
+    if top_pair is not None and buf_pair is not None:
+        if not (
+            np.allclose(top_pair[0], buf_pair[0], atol=1e-6)
+            and np.allclose(top_pair[1], buf_pair[1], atol=1e-6)
+        ):
+            raise ValueError(
+                f"Refusing --resume from {ckpt_path}: conflicting action statistics inside checkpoint "
+                "(top-level action_mean/action_std disagrees with model_state_dict buffers)."
+            )
+        return top_pair
+    if top_pair is not None:
+        return top_pair
+    if buf_pair is not None:
+        return buf_pair
+    raise ValueError(f"Refusing --resume from {ckpt_path}: checkpoint is missing action_mean/action_std.")
 
 
 class DeterministicWrapBatchSampler(BatchSampler):
@@ -371,12 +654,46 @@ def load_parent_dynamics_init(
     }
 
 
-def _find_auto_resume_checkpoint(ckpt_dir: Path) -> Path | None:
+def _find_auto_resume_checkpoint(
+    ckpt_dir: Path,
+    *,
+    allow_legacy_missing_restart_state: bool = False,
+) -> Path | None:
+    """Return the newest consistent resumable checkpoint in ``ckpt_dir``, refusing torn or missing-sidecar legacy pairs."""
+    candidates: list[Path] = []
     for name in ("last_valid.pth", "latest.pth"):
         cand = ckpt_dir / name
         if cand.is_file():
-            return cand
-    return None
+            candidates.append(cand)
+    if ckpt_dir.is_dir():
+        numbered = sorted(
+            ckpt_dir.glob("model_*.pth"),
+            key=lambda p: int(p.stem.split("_")[1]) if p.stem.split("_")[1].isdigit() else -1,
+            reverse=True,
+        )
+        for p in numbered:
+            if p not in candidates:
+                candidates.append(p)
+    if not candidates:
+        return None
+    last_err: Exception | None = None
+    for cand in candidates:
+        try:
+            ck = restricted_load_dynamics_checkpoint(cand)
+            if isinstance(ck, dict) and "epoch" in ck and "optimizer_state_dict" in ck:
+                _extract_and_validate_restart_state(
+                    ck,
+                    cand,
+                    allow_legacy_missing_restart_state=allow_legacy_missing_restart_state,
+                )
+                return cand
+        except Exception as exc:
+            last_err = exc
+            continue
+    raise ValueError(
+        f"Refusing --resume auto in {ckpt_dir}: found checkpoint file(s) but none has a consistent "
+        f"model/restart_state pair (last error: {last_err})."
+    )
 
 
 def _write_action_norm_atomic(norm_path: Path, mean: np.ndarray, std: np.ndarray) -> None:
@@ -411,6 +728,8 @@ def run_monitored_dynamics_training(
     rebind_workspace: bool = False,
     checkpoint_updates: Sequence[int] | None = None,
     max_open_handles: int = DEFAULT_MAX_OPEN_HANDLES,
+    manifest_tsv: Path | str | None = None,
+    allow_legacy_missing_restart_state: bool = False,
     inject_nonfinite_step: int | None = None,
 ) -> dict[str, Any]:
     """Run unchanged ``deform360.train.main()`` with monitoring, seeded draws, ``--init-from``, and update checkpoints."""
@@ -451,24 +770,62 @@ def run_monitored_dynamics_training(
     ckpt_dir = out / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
-    # Verify roles and compute dataset fingerprint before any training or normalization.
-    ds_identity = compute_segment_dataset_identity(train_dir, seq_len=seq_len)
+    # Verify roles first, resolve resume target, then compute dataset fingerprint binding actual segment files.
+    _verify_segment_directory_roles(train_dir, context="dynamics training directory")
     if val_dir != train_dir:
         _verify_segment_directory_roles(val_dir, context="dynamics validation directory")
 
     actual_resume_file: Path | None = None
     if resume is not None:
         if str(resume) == "auto":
-            actual_resume_file = _find_auto_resume_checkpoint(ckpt_dir)
+            actual_resume_file = _find_auto_resume_checkpoint(
+                ckpt_dir,
+                allow_legacy_missing_restart_state=allow_legacy_missing_restart_state,
+            )
         else:
             cand = Path(resume)
             if not cand.is_file():
                 raise FileNotFoundError(f"Resume checkpoint not found: {cand}")
             actual_resume_file = cand
 
+    ds_identity = compute_segment_dataset_identity(
+        train_dir,
+        seq_len=seq_len,
+        manifest_tsv=manifest_tsv,
+        is_resume=(actual_resume_file is not None),
+    )
+
     parent_init: dict[str, Any] | None = None
     norm_path = out / "action_norm_params.npz"
-    if actual_resume_file is None and init_from is not None:
+    if actual_resume_file is not None:
+        # Validate dataset identity, restart-state pair consistency, and action statistics BEFORE
+        # upstream deform360/train.py builds datasets or writes action_norm_params.npz (M1, M2, M3).
+        resume_ck = restricted_load_dynamics_checkpoint(actual_resume_file)
+        if not isinstance(resume_ck, dict) or "epoch" not in resume_ck or "optimizer_state_dict" not in resume_ck:
+            raise ValueError(f"Invalid resume checkpoint: {actual_resume_file}")
+        resume_rs = _extract_and_validate_restart_state(
+            resume_ck,
+            actual_resume_file,
+            allow_legacy_missing_restart_state=allow_legacy_missing_restart_state,
+        )
+        ckpt_id = resume_ck.get("dataset_identity")
+        if ckpt_id is None and isinstance(resume_rs, dict):
+            ckpt_id = resume_rs.get("dataset_identity")
+        _check_dataset_identity_match(ckpt_id, ds_identity, ckpt_path=actual_resume_file)
+        ckpt_mean, ckpt_std = _extract_and_validate_checkpoint_action_norm(resume_ck, actual_resume_file)
+        if norm_path.is_file():
+            d_existing = np.load(norm_path)
+            if not (
+                np.allclose(d_existing["action_mean"], ckpt_mean, atol=1e-6)
+                and np.allclose(d_existing["action_std"], ckpt_std, atol=1e-6)
+            ):
+                raise ValueError(
+                    f"Refusing --resume from {actual_resume_file}: existing {norm_path} disagrees "
+                    "with the checkpoint's action statistics."
+                )
+        else:
+            _write_action_norm_atomic(norm_path, ckpt_mean, ckpt_std)
+    elif init_from is not None:
         parent_init = load_parent_dynamics_init(
             init_from,
             expected_width=width,
@@ -671,22 +1028,24 @@ def run_monitored_dynamics_training(
         with torch.serialization.safe_globals(_numpy_safe_globals_for_trainer_checkpoint()):
             ck = orig_torch_load(f, map_location="cpu", weights_only=True)
         if isinstance(ck, dict) and "epoch" in ck and "optimizer_state_dict" in ck:
-            sidecar = Path(str(f)).with_suffix(".restart_state.pt")
-            sidecar_data = None
-            if sidecar.is_file():
-                sidecar_data = orig_torch_load(sidecar, map_location="cpu", weights_only=True)
+            restart_data = _extract_and_validate_restart_state(
+                ck,
+                f,
+                load_fn=orig_torch_load,
+                allow_legacy_missing_restart_state=allow_legacy_missing_restart_state,
+            )
             ckpt_id = ck.get("dataset_identity")
-            if ckpt_id is None and isinstance(sidecar_data, dict):
-                ckpt_id = sidecar_data.get("dataset_identity")
+            if ckpt_id is None and isinstance(restart_data, dict):
+                ckpt_id = restart_data.get("dataset_identity")
             _check_dataset_identity_match(ckpt_id, ds_identity, ckpt_path=f)
             resume_epoch = int(ck["epoch"]) + 1
             state["current_epoch"] = resume_epoch
             state["global_step"] = resume_epoch * state["iters"]
             if "best_val" in ck:
                 state["best_val"] = float(ck["best_val"])
-            if isinstance(sidecar_data, dict):
-                state["pending_restore_rng"] = sidecar_data.get("rng_state")
-                state["global_step"] = int(sidecar_data.get("global_step", state["global_step"]))
+            if isinstance(restart_data, dict):
+                state["pending_restore_rng"] = restart_data.get("rng_state")
+                state["global_step"] = int(restart_data.get("global_step", state["global_step"]))
         return ck
 
     def patched_step(model, z_hist, actions, anchor, anchor_action, noise):
@@ -770,11 +1129,18 @@ def run_monitored_dynamics_training(
             state["last_grad_finite"] = False
         return norm
 
-    def _enrich_checkpoint_payload(obj: dict[str, Any]) -> dict[str, Any]:
+    def _enrich_checkpoint_payload(obj: dict[str, Any], *, include_restart_state: bool = True) -> dict[str, Any]:
         enriched = dict(obj)
         enriched["global_step"] = int(state["global_step"])
         enriched["dataset_identity"] = ds_identity
         enriched["init_from"] = str(init_from) if init_from is not None else None
+        if include_restart_state and "epoch" in obj:
+            enriched["restart_state"] = {
+                "epoch": int(obj["epoch"]),
+                "global_step": int(state["global_step"]),
+                "dataset_identity": ds_identity,
+                "rng_state": _capture_rng_state(),
+            }
         model = state["model_ref"]
         if model is not None:
             lo_np = model.lo.detach().cpu().numpy().astype(np.float32)
@@ -801,18 +1167,12 @@ def run_monitored_dynamics_training(
                 "action_mean": amean,
                 "action_std": astd,
                 "args": dict(run_config),
-            }
+            },
+            include_restart_state=True,
         )
+        payload["restart_state"]["ep_step"] = int(state["ep_step"] - 1)
         dst = ckpt_dir / f"update_{step_num:06d}.pth"
         _atomic_torch_save(payload, dst, save_fn=orig_torch_save)
-        sidecar = {
-            "epoch": int(state["current_epoch"]),
-            "ep_step": int(state["ep_step"] - 1),
-            "global_step": int(step_num),
-            "dataset_identity": ds_identity,
-            "rng_state": _capture_rng_state(),
-        }
-        _atomic_torch_save(sidecar, dst.with_suffix(".restart_state.pt"), save_fn=orig_torch_save)
         state["update_checkpoints"].append(str(dst))
         return dst
 
@@ -871,22 +1231,14 @@ def run_monitored_dynamics_training(
     def patched_torch_save(obj, f, *args, **kwargs):
         fp = Path(str(f))
         if isinstance(obj, dict) and "epoch" in obj:
-            enriched = _enrich_checkpoint_payload(obj)
+            # M3: Embed restart_state directly in the single atomic checkpoint so model weights,
+            # optimizer, scheduler, dataset identity, and RNG state commit in one os.replace().
+            enriched = _enrich_checkpoint_payload(obj, include_restart_state=True)
             if "best_val" in obj:
                 state["best_val"] = float(obj["best_val"])
             _atomic_torch_save(enriched, fp, save_fn=orig_torch_save)
-            if fp.name in ("latest.pth", f"model_{obj['epoch']}.pth"):
-                sidecar_payload = {
-                    "epoch": int(obj["epoch"]),
-                    "global_step": int(state["global_step"]),
-                    "dataset_identity": ds_identity,
-                    "rng_state": _capture_rng_state(),
-                }
-                _atomic_torch_save(sidecar_payload, fp.with_suffix(".restart_state.pt"), save_fn=orig_torch_save)
-                if fp.name == "latest.pth":
-                    lv = fp.parent / "last_valid.pth"
-                    _atomic_torch_save(enriched, lv, save_fn=orig_torch_save)
-                    _atomic_torch_save(sidecar_payload, lv.with_suffix(".restart_state.pt"), save_fn=orig_torch_save)
+            if fp.name == "latest.pth":
+                _atomic_torch_save(enriched, fp.parent / "last_valid.pth", save_fn=orig_torch_save)
             return
         _atomic_torch_save(obj, fp, save_fn=orig_torch_save)
 
@@ -1044,6 +1396,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=DEFAULT_MAX_OPEN_HANDLES,
         help="Maximum concurrently open segment HDF5 handles per dataset worker (default 64).",
     )
+    p.add_argument(
+        "--manifest-tsv",
+        default=None,
+        help="Optional segment manifest TSV (path, sha256[, bytes]) matched by resolved full path to bind continuation digests without re-hashing every segment file.",
+    )
+    p.add_argument(
+        "--allow-legacy-missing-restart-state",
+        action="store_true",
+        help="Explicitly allow resuming a legacy dynamics checkpoint that has neither embedded restart_state nor a .restart_state.pt sidecar.",
+    )
     args = p.parse_args(argv)
 
     run_monitored_dynamics_training(
@@ -1070,6 +1432,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         rebind_workspace=args.rebind_workspace,
         checkpoint_updates=args.checkpoint_updates,
         max_open_handles=args.max_open_handles,
+        manifest_tsv=args.manifest_tsv,
+        allow_legacy_missing_restart_state=args.allow_legacy_missing_restart_state,
     )
     return 0
 
